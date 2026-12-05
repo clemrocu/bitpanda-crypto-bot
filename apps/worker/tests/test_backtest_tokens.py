@@ -33,6 +33,8 @@ hand-checks the token NAV model on fully controlled synthetic scenarios:
      the 1 % exit fee share is isolated (fee-free run).
  19. Intraday oracle1S_fall: hindsight day selection trades only days
      that close below their first hourly close.
+ 20. crash_1d/3d/14d lookbacks: each pre-registered window fires on its
+     own fixture while every other trigger stays silent.
 Exit 0 + "N/N PASS" when every check holds.
 """
 
@@ -760,6 +762,78 @@ def check_crash_anticip():
     return "crash_anticip_15/20_1s: earlier triggers see smaller falls"
 
 
+def check_crash_lookbacks():
+    # LOOKBACK family (revoir les seuils): 1-day <= -10 %, 3-day <= -15 %,
+    # 14-day <= -25 %, same ongoing state machine and BTC1S fees as the
+    # 7-day modes. Each fixture isolates its window: no other trigger fires.
+    # 1) 1-DAY window: -11 % single days fire crash_1d_10_1s, re-entry on a
+    #    second fall; the 7-day and 14-day states stay silent.
+    bars = _day_bars(300, 100.0)
+    bars.append(_day(300, 89.0))   # 1d -11 % <= -10 % -> short
+    bars.append(_day(301, 95.0))   # 1d +6.7 % -> state over -> exit at 95
+    bars.append(_day(302, 84.0))   # 1d -11.6 % -> SECOND fall fires
+    bars.append(_day(303, 90.0))   # 1d +7.1 % -> exit at 90
+    res = backtest.simulate_daily_lev(bars, config, mode="crash_1d_10_1s")
+    assert res["trades"] == 2 and res["liquidations"] == 0, res
+    t1, t2 = res["trade_log"]
+    assert t1["side"] == "short" and t1["days"] == 1, t1
+    expected1 = ((2 - 95.0 / 89.0) * (0.999 ** 1) * 0.99 - 1) * 100
+    assert abs(t1["pct"] - expected1) < 0.01, (t1["pct"], expected1)
+    assert t2["side"] == "short" and t2["days"] == 1, t2
+    expected2 = ((2 - 90.0 / 84.0) * (0.999 ** 1) * 0.99 - 1) * 100
+    assert abs(t2["pct"] - expected2) < 0.01, (t2["pct"], expected2)
+    # the same fixture is invisible to the 7-day and 14-day states
+    for late in ("crash_ongoing_short_1s", "crash_14d_25_1s"):
+        res_late = backtest.simulate_daily_lev(bars, config, mode=late)
+        assert res_late["trades"] == 0, (late, res_late)
+
+    # 2) 3-DAY window: a 3-day -17 % cascade (each day > -10 %) fires
+    #    crash_3d_15_1s only: the 7-day return bottoms at -9.8 % because
+    #    the window includes the earlier recovery.
+    bars3 = _day_bars(294, 100.0)
+    bars3.append(_day(294, 92.0))   # dip (1d -8 %)
+    bars3.append(_day(295, 95.0))
+    bars3.append(_day(296, 98.0))
+    bars3.append(_day(297, 100.0))  # 3-day base
+    bars3.append(_day(298, 100.0))
+    bars3.append(_day(299, 94.0))   # 1d -6 %
+    bars3.append(_day(300, 88.5))   # 1d -5.9 %
+    bars3.append(_day(301, 83.0))   # 3d 83/100 -17 % <= -15 % -> short
+    bars3.append(_day(302, 88.0))   # 3d -6.4 % -> state over -> exit at 88
+    res3 = backtest.simulate_daily_lev(bars3, config, mode="crash_3d_15_1s")
+    assert res3["trades"] == 1 and res3["liquidations"] == 0, res3
+    t3 = res3["trade_log"][0]
+    assert t3["side"] == "short" and t3["days"] == 1, t3
+    expected3 = ((2 - 88.0 / 83.0) * (0.999 ** 1) * 0.99 - 1) * 100
+    assert abs(t3["pct"] - expected3) < 0.01, (t3["pct"], expected3)
+    for other in ("crash_1d_10_1s", "crash_anticip_15_1s",
+                  "crash_ongoing_short_1s"):
+        res_other = backtest.simulate_daily_lev(bars3, config, mode=other)
+        assert res_other["trades"] == 0, (other, res_other)
+
+    # 3) 14-DAY window: a slow -25.7 % cascade of fourteen -2.1 % days is
+    #    ONLY visible to the 14-day state (the 7-day return bottoms at
+    #    -13.8 %), exit the day the state ends.
+    bars14 = _day_bars(300, 100.0)
+    p = 100.0
+    for i in range(14):
+        p *= 0.979
+        bars14.append(_day(300 + i, round(p, 6)))
+    bars14.append(_day(314, 80.0))  # 14d 80/97.9 -18.3 % -> exit at 80
+    res14 = backtest.simulate_daily_lev(bars14, config, mode="crash_14d_25_1s")
+    assert res14["trades"] == 1 and res14["liquidations"] == 0, res14
+    t14 = res14["trade_log"][0]
+    assert t14["side"] == "short" and t14["days"] == 1, t14
+    expected14 = ((2 - 80.0 / round(p, 6)) * (0.999 ** 1) * 0.99 - 1) * 100
+    assert abs(t14["pct"] - expected14) < 0.01, (t14["pct"], expected14)
+    # every shorter window misses the slow cascade entirely
+    for other in ("crash_1d_10_1s", "crash_3d_15_1s", "crash_anticip_15_1s",
+                  "crash_ongoing_short_1s"):
+        res_other = backtest.simulate_daily_lev(bars14, config, mode=other)
+        assert res_other["trades"] == 0, (other, res_other)
+    return "crash_1d/3d/14d lookbacks: isolated windows, state machines"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -840,6 +914,7 @@ def main() -> int:
         check_daily_lev_events,
         check_crash_ongoing,
         check_crash_anticip,
+        check_crash_lookbacks,
         check_fusion_parse,
         check_daily_parity,
     ]

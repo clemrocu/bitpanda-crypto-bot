@@ -745,7 +745,8 @@ DAILY_LEV_MODES = ("ema200_short_1s", "ema200_margin_2x",
                    "ema200_margin_2x_hi", "ema200_short_1s_momo",
                    "ema200_margin_2x_momo", "crash_short_1s",
                    "rebound_margin_2x", "crash_ongoing_short_1s",
-                   "crash_anticip_15_1s", "crash_anticip_20_1s")
+                   "crash_anticip_15_1s", "crash_anticip_20_1s",
+                   "crash_1d_10_1s", "crash_3d_15_1s", "crash_14d_25_1s")
 DAILY_LEV_SPEC = {
     "ema200_short_1s": {"side": "short", "night_fee": 0.001,
                         "exit_fee": 0.01},
@@ -794,6 +795,22 @@ DAILY_LEV_SPEC = {
     "crash_anticip_20_1s": {"side": "short", "night_fee": 0.001,
                             "exit_fee": 0.01, "event_7d": -0.20,
                             "exit_7d": -0.20},
+    # LOOKBACK family (Clément's ask: revoir les seuils - the 7-day lookback
+    # makes the crash state observable only once most of the fall is done).
+    # Same ongoing state machine and BTC1S fee model, with the event window
+    # generalized (event_lb); pre-registered round thresholds fixed a priori,
+    # no tuning, reported whatever the outcome: 1-day return <= -10 % (the
+    # Dec-2026 krach class: -11 to -15 % days), 3-day <= -15 %, 14-day
+    # <= -25 % (slow cascades). Spectrum now spans 1/3/7/14-day windows.
+    "crash_1d_10_1s": {"side": "short", "night_fee": 0.001,
+                      "exit_fee": 0.01, "event_7d": -0.10,
+                      "exit_7d": -0.10, "event_lb": 1},
+    "crash_3d_15_1s": {"side": "short", "night_fee": 0.001,
+                      "exit_fee": 0.01, "event_7d": -0.15,
+                      "exit_7d": -0.15, "event_lb": 3},
+    "crash_14d_25_1s": {"side": "short", "night_fee": 0.001,
+                       "exit_fee": 0.01, "event_7d": -0.25,
+                       "exit_7d": -0.25, "event_lb": 14},
 }
 
 
@@ -850,7 +867,9 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
         confirm = bool(spec.get("confirm_ema50"))
         hold_days = spec.get("hold_days")
         exit_7d = spec.get("exit_7d")
-        r7 = (c / closes[-8] - 1.0) if len(closes) >= 8 else None
+        ev_lb = spec.get("event_lb", 7)
+        r7 = (c / closes[-(ev_lb + 1)] - 1.0) if len(closes) >= ev_lb + 1 \
+            else None
         want_long = e200 is not None and c > e200
         want_short = e200 is not None and c < e200
         # momo modes: entries need the regime flag AND the EMA50

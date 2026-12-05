@@ -57,11 +57,19 @@ CRASH_ONGOING_10Y = -64
 
 
 def _leveraged_advice(reg: dict) -> str:
-    """Daily leveraged verdict, fed by the recent market data."""
+    """Daily leveraged verdict, fed by the recent market data.
+
+    BTC1S wording: the ONLY viable operation is BUYING the token (a
+    1x-short BTC exposure; entry 0 %, exit 1 % commission, 0.1 %/night
+    financing). Bitpanda offers no way to short-sell the token itself,
+    and every backtest below models that buy. The verdicts say
+    "achat BTC1S (short BTC)" so the direction is never ambiguous.
+    """
     mom7 = reg.get("mom_7d_pct")
     if mom7 is not None and mom7 <= CRASH_TRIGGER_7D_PCT:
-        return (f"CHUTE BRUTALE (7j {mom7:+.0f} %) : short BTC1S NON, "
-                f"meme en cours ({CRASH_ONGOING_10Y} % sur 10 ans, "
+        return (f"CHUTE BRUTALE (7j {mom7:+.0f} %) : achat BTC1S "
+                f"(short BTC) NON, meme en cours "
+                f"({CRASH_ONGOING_10Y} % sur 10 ans, "
                 f"14 trades dont 3 gagnants : l'etat s'arrete au rebond "
                 f"en V, mars 2020 -30 % ; tenue 30 j : "
                 f"{CRASH_SHORT_10Y} %). Bot reste long/cash spot.")
@@ -75,7 +83,8 @@ def _leveraged_advice(reg: dict) -> str:
     if mom30 is not None and above50 is not None:
         trend = (f"mom 30j {mom30:+.0f} %, "
                  f"{'au-dessus' if above50 else 'sous'} EMA50. ")
-    return (f"{trend}Leviers : short BTC1S NON ({LEVERAGED_SHORT_10Y} % "
+    return (f"{trend}Leviers : achat BTC1S (short BTC) NON "
+            f"({LEVERAGED_SHORT_10Y} % "
             f"sur 10 ans, {LEVERAGED_SHORT_MOMO_10Y} % avec filtre CT) ; "
             f"marge 2x NON (+{LEVERAGED_MARGIN_10Y} % vs +{SPOT_10Y} % "
             f"en spot, +{LEVERAGED_MARGIN_MOMO_10Y} % avec filtre CT).")

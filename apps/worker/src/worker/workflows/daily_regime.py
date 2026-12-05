@@ -23,17 +23,35 @@ with workflow.unsafe.imports_passed_through():
     from worker.config import SessionConfig
 
 
-# Pre-registered leveraged advice, from the 10-year leveraged overlays of
-# the SAME regime (backtest modes ema200_short_1s / ema200_margin_2x[_hi],
-# revision ae1cdba): the exact mirror short on BTC1S loses 92.6 % over
-# the window (2.4 % win rate, 2 positive years out of 9: bear-market
-# rallies plus 0.1 %/night financing), and margin 2x returns +2 603 %
-# vs +6 772 % in spot (funding 0.18 %/day eats more than the saved
-# friction; the 0.3 %/day reading: +477 %). Both verdicts are NON in
-# every regime; the bot itself stays long/cash spot.
-LEVERAGED_ADVICE = ("Leviers : marge 2x NON (+2603 % sur 10 ans vs "
-                    "+6772 % en spot, DD 76 %) ; short BTC1S NON "
-                    "(-93 %, 2 annees positives sur 9).")
+# Leveraged advice, DYNAMIC: grounded in (1) the day's recent market data
+# (30-day momentum, close vs the EMA50 of daily closes) and (2) the
+# 10-year leveraged overlays of the SAME regime, INCLUDING the
+# pre-registered short-term-confirmation variants (revision 9e9fced):
+# mirror short on BTC1S -92.6 % plain / -91.5 % with EMA50 confirmation
+# (9 negative years out of 9), margin 2x +2 603 % plain / +1 111 %
+# with confirmation, vs +6 772 % in spot. Even conditioned on a
+# short-term downtrend, the short loses; even confirmed, the margin
+# loses to spot. Verdicts are NON in every regime; the bot itself stays
+# long/cash spot and never executes a leveraged vehicle.
+LEVERAGED_SHORT_10Y = -92
+LEVERAGED_SHORT_MOMO_10Y = -91
+LEVERAGED_MARGIN_10Y = 2603
+LEVERAGED_MARGIN_MOMO_10Y = 1111
+SPOT_10Y = 6772
+
+
+def _leveraged_advice(reg: dict) -> str:
+    """Daily leveraged verdict, fed by the recent market data."""
+    mom30 = reg.get("mom_30d_pct")
+    above50 = reg.get("above_ema50")
+    trend = ""
+    if mom30 is not None and above50 is not None:
+        trend = (f"mom 30j {mom30:+.0f} %, "
+                 f"{'au-dessus' if above50 else 'sous'} EMA50. ")
+    return (f"{trend}Leviers : short BTC1S NON ({LEVERAGED_SHORT_10Y} % "
+            f"sur 10 ans, {LEVERAGED_SHORT_MOMO_10Y} % avec filtre CT) ; "
+            f"marge 2x NON (+{LEVERAGED_MARGIN_10Y} % vs +{SPOT_10Y} % "
+            f"en spot, +{LEVERAGED_MARGIN_MOMO_10Y} % avec filtre CT).")
 
 
 class DailyResult(BaseModel):
@@ -54,6 +72,11 @@ class DailyResult(BaseModel):
     prev_regime_days: int | None = None
     regime_since: str | None = None
     leveraged_advice: str | None = None
+    # Recent market data + short-term trend feeding the daily advice.
+    ema50_daily: float | None = None
+    above_ema50: bool | None = None
+    mom_7d_pct: float | None = None
+    mom_30d_pct: float | None = None
     daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
     position_qty: float | None = None
     swing_signal: bool | None = None   # secondary H4 candidate, log only
@@ -85,6 +108,7 @@ class DailyRegime:
         action = decision["action"]
         close, e200 = reg.get("close"), reg.get("ema200")
         dist = reg.get("distance_pct")
+        advice = _leveraged_advice(reg)
 
         if action == "BUY":
             title = "Bitpanda daily: GO LONG"
@@ -92,7 +116,7 @@ class DailyRegime:
                     f"({dist:+.1f} %). Flat -> BUY signal "
                     f"(executor: btc-poll). {decision['reason']}. "
                     f"Fin d'un régime cash de {reg.get('prev_regime_days')} jours. "
-                    f"{LEVERAGED_ADVICE}")
+                    f"{advice}")
             priority, tags = "default", "chart_with_upwards_trend"
         elif action == "SELL":
             title = "Bitpanda daily: GO CASH"
@@ -100,7 +124,7 @@ class DailyRegime:
                     f"({dist:+.1f} %). Position {qty:.8f} BTC -> SELL signal "
                     f"(executor: btc-poll). Fin d'un régime long de "
                     f"{reg.get('prev_regime_days')} jours. "
-                    f"{LEVERAGED_ADVICE}")
+                    f"{advice}")
             priority, tags = "high", "chart_with_downwards_trend"
         elif action == "SKIP":
             title = "Bitpanda daily: evaluation blocked"
@@ -114,7 +138,7 @@ class DailyRegime:
                     f"Régime {'long' if reg.get('want_long') else 'cash'} "
                     f"depuis {reg.get('days_in_regime')} jours "
                     f"(flip le {reg.get('regime_since')}). "
-                    f"{LEVERAGED_ADVICE}")
+                    f"{advice}")
             priority, tags = "low", "white_check_mark"
 
         notified = await notify(title, body, priority, tags)
@@ -133,7 +157,11 @@ class DailyRegime:
             days_in_regime=reg.get("days_in_regime"),
             prev_regime_days=reg.get("prev_regime_days"),
             regime_since=reg.get("regime_since"),
-            leveraged_advice=LEVERAGED_ADVICE,
+            leveraged_advice=advice,
+            ema50_daily=reg.get("ema50"),
+            above_ema50=reg.get("above_ema50"),
+            mom_7d_pct=reg.get("mom_7d_pct"),
+            mom_30d_pct=reg.get("mom_30d_pct"),
             position_qty=qty or None,
             swing_signal=decision.get("swing_signal"),
             notified=delivered,

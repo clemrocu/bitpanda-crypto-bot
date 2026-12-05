@@ -427,6 +427,63 @@ def check_intraday_marg2x():
     return "intraday marg2x: funding prorated per hour + closing fee"
 
 
+# ------------------------------------------------------------------
+# daily-timeframe regime strategies (long-only spot)
+# ------------------------------------------------------------------
+def _day_bars(n: int, price: float) -> list[dict]:
+    return [{"ts": d * DAY, "open": price, "high": price, "low": price,
+             "close": price} for d in range(n)]
+
+
+def _day(i: int, price: float) -> dict:
+    return {"ts": i * DAY, "open": price, "high": price, "low": price,
+            "close": price}
+
+
+def check_daily_sma200_filter():
+    # flat series never trades (strict close > SMA)
+    res_flat = backtest.simulate_daily(_day_bars(300, 100.0), config,
+                                       mode="sma200_filter")
+    assert res_flat["trades"] == 0, res_flat
+    bars = _day_bars(200, 100.0)
+    bars.append(_day(200, 110.0))   # close > SMA200 (100.55) -> enter at 110
+    bars.append(_day(201, 100.0))   # close < SMA200 (100.05) -> exit at 100
+    res = backtest.simulate_daily(bars, config, mode="sma200_filter")
+    assert res["trades"] == 1, res
+    t = res["trade_log"][0]
+    expected = ((100.0 / 110.0) * (0.99 / 1.01) - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    assert t["days"] == 1, t
+    return "daily sma200_filter: warm-up + round trip hand-checked"
+
+
+def check_daily_cross50_200():
+    bars = _day_bars(200, 100.0)
+    bars.append(_day(200, 200.0))  # SMA50 102 > SMA200 100.5 -> enter at 200
+    for k in range(11):
+        bars.append(_day(201 + k, 90.0))  # SMA50 <= SMA200 at k=10 -> exit
+    res = backtest.simulate_daily(bars, config, mode="cross50_200")
+    assert res["trades"] == 1, res
+    t = res["trade_log"][0]
+    expected = ((90.0 / 200.0) * (0.99 / 1.01) - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    assert t["days"] == 10, t
+    return "daily cross50_200: golden cross entry, death cross exit"
+
+
+def check_daily_donchian():
+    bars = _day_bars(60, 100.0)
+    bars.append(_day(60, 110.0))  # close above the prior 55-day high -> enter
+    bars.append(_day(61, 95.0))   # close below the prior 20-day low -> exit
+    res = backtest.simulate_daily(bars, config, mode="donchian55_20")
+    assert res["trades"] == 1, res
+    t = res["trade_log"][0]
+    expected = ((95.0 / 110.0) * (0.99 / 1.01) - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    assert t["days"] == 1, t
+    return "daily donchian55_20: breakout entry, channel exit"
+
+
 def main() -> int:
     checks = [
         check_nav_helpers,
@@ -444,6 +501,9 @@ def main() -> int:
         check_margin_liquidation,
         check_margin_gap_stop,
         check_intraday_marg2x,
+        check_daily_sma200_filter,
+        check_daily_cross50_200,
+        check_daily_donchian,
     ]
     names = []
     for fn in checks:

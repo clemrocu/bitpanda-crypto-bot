@@ -681,6 +681,144 @@ def daily_stats(h1: list[dict]) -> dict[str, Any]:
 # ------------------------------------------------------------------
 # activity + fetch
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# daily-timeframe regime strategies (long-only spot, evaluated once per
+# UTC daily close: the only vehicle the bot can actually trade through
+# the v2 quotes API). The 1h/2y window holds a single bear regime; the
+# daily window spans several bull/bear cycles and is where a regime
+# filter can actually be validated.
+# ------------------------------------------------------------------
+DAILY_MODES = ("sma200_filter", "ema200_filter", "cross50_200",
+               "donchian55_20")
+DAILY_RANGE = "10y"
+
+
+def simulate_daily(bars: list[dict], cfg, *, fee_side: float = 0.01,
+                   mode: str = "sma200_filter") -> dict[str, Any]:
+    """One long-only regime strategy over daily closes.
+
+    Signals are evaluated on the CLOSE of each UTC day (the bot's poll
+    executes shortly after 00:00 UTC). Entry and exit both pay
+    ``fee_side`` friction (0.99 % fee class + spread basis). All-in,
+    budget compounded, buy&hold over the same window for reference.
+
+    Modes:
+      sma200_filter  long while close > SMA200, exit when close < SMA200
+      ema200_filter  same with the EMA200
+      cross50_200    long while SMA50 > SMA200 (golden/death cross)
+      donchian55_20  enter on a close above the prior 55-day high, exit
+                     on a close below the prior 20-day low
+    """
+    closes: list[float] = []
+    emas: dict[int, float | None] = {50: None, 200: None}
+    equity = cfg.max_notional_eur
+    peak = equity
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    in_market = 0
+    eq_list: list[float] = []
+
+    def sma(p: int) -> float | None:
+        if len(closes) < p:
+            return None
+        return statistics.fmean(closes[-p:])
+
+    for i, b in enumerate(bars):
+        c = b["close"]
+        closes.append(c)
+        for p, e in list(emas.items()):
+            prev = emas[p]
+            emas[p] = c if prev is None else (
+                c * (2.0 / (p + 1)) + prev * (1 - 2.0 / (p + 1)))
+        if mode == "donchian55_20":
+            if pos is None and i >= 55:
+                hh = max(x["high"] for x in bars[i - 55:i])
+                if c > hh:
+                    pos = {"qty": equity / (c * (1 + fee_side)), "entry": c,
+                           "ts": b["ts"], "i": i, "cost": equity}
+            elif pos is not None and i >= 20:
+                ll = min(x["low"] for x in bars[i - 20:i])
+                if c < ll:
+                    proceeds = pos["qty"] * c * (1 - fee_side)
+                    _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
+                    equity = proceeds
+                    pos = None
+        else:
+            if mode == "sma200_filter":
+                s200 = sma(200)
+                want = c > s200 if s200 is not None else False
+            elif mode == "ema200_filter":
+                e200 = emas[200]
+                want = c > e200 if e200 is not None else False
+            else:  # cross50_200
+                s50, s200 = sma(50), sma(200)
+                want = (s50 is not None and s200 is not None and s50 > s200)
+            if pos is None and want:
+                pos = {"qty": equity / (c * (1 + fee_side)), "entry": c,
+                       "ts": b["ts"], "i": i, "cost": equity}
+            elif pos is not None and not want:
+                proceeds = pos["qty"] * c * (1 - fee_side)
+                _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
+                equity = proceeds
+                pos = None
+        if pos is not None:
+            in_market += 1
+        mtm = pos["qty"] * c * (1 - fee_side) if pos is not None else equity
+        peak = max(peak, mtm)
+        max_dd = max(max_dd, (peak - mtm) / peak)
+        eq_list.append(mtm)
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    yearly: dict[int, list[float]] = {}
+    for j, b in enumerate(bars):
+        yr = datetime.fromtimestamp(b["ts"], timezone.utc).year
+        if yr not in yearly:
+            yearly[yr] = [eq_list[j - 1] if j else eq_list[0], eq_list[j]]
+        yearly[yr][1] = eq_list[j]
+    days_total = max(1, (bars[-1]["ts"] - bars[0]["ts"]) / 86400) if bars else 1
+    bh = (closes[-1] / closes[0] - 1) * 100 if bars else 0.0
+    years_n = days_total / 365.0
+    return {
+        "mode": mode,
+        "bars": len(bars),
+        "window_utc": [
+            datetime.fromtimestamp(bars[0]["ts"], timezone.utc).isoformat(),
+            datetime.fromtimestamp(bars[-1]["ts"], timezone.utc).isoformat(),
+        ] if bars else None,
+        "fee_side_pct": round(fee_side * 100, 2),
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "avg_hold_days": round(statistics.fmean(
+            [t["days"] for t in trades]), 1) if trades else None,
+        "total_pnl_eur": round(equity - cfg.max_notional_eur, 2),
+        "return_pct": round((equity / cfg.max_notional_eur - 1) * 100, 2),
+        "cagr_pct": round(((equity / cfg.max_notional_eur)
+                           ** (1 / years_n) - 1) * 100, 2) if years_n else None,
+        "buyhold_pct": round(bh, 2),
+        "buyhold_cagr_pct": round((((closes[-1] / closes[0])
+                                    ** (1 / years_n)) - 1) * 100, 2)
+        if bars and closes[0] > 0 else None,
+        "max_dd_pct": round(max_dd * 100, 2),
+        "in_market_pct": round(in_market / max(1, len(bars)) * 100, 1),
+        "yearly_returns_pct": {str(k): round((v[1] / v[0] - 1) * 100, 1)
+                               for k, v in sorted(yearly.items())},
+        "trade_log": trades,
+    }
+
+
+def _daily_close_trade(trades: list, pos: dict, exit_price: float,
+                       exit_ts: int, exit_i: int, proceeds: float) -> None:
+    pnl = proceeds - pos["cost"]
+    trades.append({
+        "entry_ts": pos["ts"], "exit_ts": exit_ts,
+        "entry": round(pos["entry"], 2), "exit": round(exit_price, 2),
+        "pnl_eur": round(pnl, 2),
+        "pct": round(pnl / pos["cost"] * 100, 3),
+        "days": exit_i - pos["i"],
+    })
+
+
 async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     async with httpx.AsyncClient(timeout=60) as http:
@@ -691,7 +829,7 @@ async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     ts = result["timestamp"]
     q = result["indicators"]["quote"][0]
     now_epoch = datetime.now(timezone.utc).timestamp()
-    step = {"1h": 3600, "30m": 1800, "15m": 900}[interval]
+    step = {"1h": 3600, "30m": 1800, "15m": 900, "1d": 86400}[interval]
     h1 = [
         {"ts": t, "open": float(o), "high": float(h), "low": float(l), "close": float(c)}
         for t, o, h, l, c in zip(ts, q["open"], q["high"], q["low"], q["close"])
@@ -784,6 +922,14 @@ async def run_backtest(config: SessionConfig | None = None,
     # flat before UTC midnight (no financing fee), capped 50 EUR/day.
     intraday = [simulate_intraday(h1, cfg, mode=m) for m in INTRADAY_MODES]
     intraday.append(simulate_intraday(h1, cfg, mode="orbboth", exit_fee=0.015))
+    # Daily-timeframe regime strategies on the longest Yahoo history: the
+    # 1h/2y window holds a single bear regime, the daily window spans
+    # several bull/bear cycles. All long-only spot (the only vehicle the
+    # bot can execute through the v2 quotes API).
+    d1 = await fetch_h1(cfg.yahoo_symbol, "1d", DAILY_RANGE)
+    daily = ([simulate_daily(d1, cfg, fee_side=fee_side, mode=m)
+              for m in DAILY_MODES] if len(d1) >= 400
+             else [{"error": f"not enough daily bars: {len(d1)}"}])
     return {
         "bars": len(h4),
         "window_utc": [
@@ -802,4 +948,5 @@ async def run_backtest(config: SessionConfig | None = None,
         "daily_move_stats": daily_stats(h1),
         "variants": variants,
         "intraday": intraday,
+        "daily": daily,
     }

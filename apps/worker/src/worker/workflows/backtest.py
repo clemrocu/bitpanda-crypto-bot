@@ -30,6 +30,7 @@ class BacktestResult(BaseModel):
     daily_move_stats: dict[str, Any] | None = None
     variants: list[dict[str, Any]] | None = None
     intraday: list[dict[str, Any]] | None = None
+    daily: list[dict[str, Any]] | None = None
     error: str | None = None
 
 
@@ -57,4 +58,5 @@ class Backtest:
             fee_side_base_pct=out["fee_side_base_pct"],
             daily_move_stats=out["daily_move_stats"],
             variants=out["variants"], intraday=out["intraday"],
+            daily=out["daily"],
         )

@@ -160,34 +160,37 @@ async def read_account_state(config: SessionConfig) -> dict[str, Any]:
     if positions is None:
         return {"read_error": "portfolio unreadable", "position": None,
                 "eur_balance": None, "limits": None}
-    eur = next((p for p in positions if p["is_fiat"] and p["symbol"] == config.fiat), None)
-    btc = next((p for p in positions if not p["is_fiat"] and p["id"] == asset_id), None)
-    eur_balance = float(eur["currency_balance"] or 0.0) if eur else 0.0
+    eur = next((p for p in positions
+                if p["is_fiat"] and p["currency_id"] == currency_id), None)
+    btc = next((p for p in positions if p["asset_id"] == asset_id), None)
+    eur_balance = float(eur["balance"] or 0.0) if eur else 0.0
     position = None
     if btc and float(btc["balance"] or 0.0) > 0:
         position = {
             "qty": float(btc["balance"]),
-            "pru": float(btc["average_buy_price"] or 0.0) or None,
+            "pru": btc["average_buy_price"],
         }
-    # ledger from operations
+    # ledger from operations (server-side filtered to ops touching BTC, but
+    # with ALL their transactions, fiat legs included)
     from_iso = (datetime.now(timezone.utc) - timedelta(days=OPS_LOOKBACK_DAYS)) \
-        .isoformat()
-    ops = await client.get_operations(from_iso)
+        .isoformat().replace("+00:00", "Z")
+    ops = await client.get_operations(from_iso, asset_id=asset_id)
     legs = []
     if ops is not None:
         for op in ops:
-            leg = bitpanda_lib.BitpandaClient.trade_legs(op, asset_id, currency_id)
-            if leg and abs(leg["qty_delta"]) > 0:
-                legs.append(leg)
+            legs.extend(bitpanda_lib.BitpandaClient.trade_legs(
+                op, asset_id, currency_id))
+        legs = [l for l in legs if abs(l["qty_delta"]) > 0]
         legs.sort(key=lambda l: str(l["ts"]))
     today = datetime.now(PARIS).date().isoformat()
     ledger = _ledger(legs, today) if ops is not None else {
         "buys_today": 0, "today_realized_pnl": 0.0, "consec_losses": 0,
         "last_close": None, "last_sell": None}
-    # entry time of the open position: the first buy leg of the open roundtrip
+    # entry time of the open position: the buy leg of the OPEN roundtrip
     if position:
-        open_legs = [l for l in legs if l["qty_delta"] > 0]
-        position["opened_at"] = open_legs[0]["ts"] if open_legs else None
+        open_trip = next((t for t in reversed(_roundtrips(legs)) if t["open"]),
+                         None)
+        position["opened_at"] = open_trip["buy_ts"] if open_trip else None
     limits = await client.get_trading_limit()
     state = {
         "eur_balance": eur_balance,
@@ -281,7 +284,7 @@ async def execute_exit(config: SessionConfig, state: dict[str, Any],
         # The accept may have gone through: re-read the position.
         await _sleep(4)
         check = await client.get_portfolio(asset_id=asset_id)
-        remaining = next((float(p["balance"] or 0.0) for p in check if p["id"] == asset_id), 0.0)
+        remaining = next((float(p["balance"] or 0.0) for p in check if p["asset_id"] == asset_id), 0.0)
         if remaining < qty * 0.5:
             await _notify_http(
                 title="Bitpanda bot: sell in timeout, position closed",
@@ -408,7 +411,7 @@ async def execute_entry(config: SessionConfig, decision: dict[str, Any]) -> Orde
         # The accept may have gone through: re-read the position.
         await _sleep(4)
         check = await client.get_portfolio(asset_id=asset_id)
-        bought = next((float(p["balance"] or 0.0) for p in check if p["id"] == asset_id), 0.0)
+        bought = next((float(p["balance"] or 0.0) for p in check if p["asset_id"] == asset_id), 0.0)
         if bought >= qty * 0.5:
             await _notify_http(
                 title="Bitpanda bot: order in timeout, position opened",

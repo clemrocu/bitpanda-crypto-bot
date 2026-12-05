@@ -25,6 +25,7 @@ jobs:
           ./.venv/bin/pip install --disable-pip-version-check --quiet pydantic
           ./.venv/bin/python apps/worker/tests/test_rules.py
           ./.venv/bin/python apps/worker/tests/test_strategy.py
+          ./.venv/bin/python apps/worker/tests/test_bitpanda_parsing.py
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Frozen-lock sync diagnosis (non-blocking, never fails the job)
         run: |

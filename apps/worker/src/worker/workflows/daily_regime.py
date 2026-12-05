@@ -23,6 +23,19 @@ with workflow.unsafe.imports_passed_through():
     from worker.config import SessionConfig
 
 
+# Pre-registered leveraged advice, from the 10-year leveraged overlays of
+# the SAME regime (backtest modes ema200_short_1s / ema200_margin_2x[_hi],
+# revision ae1cdba): the exact mirror short on BTC1S loses 92.6 % over
+# the window (2.4 % win rate, 2 positive years out of 9: bear-market
+# rallies plus 0.1 %/night financing), and margin 2x returns +2 603 %
+# vs +6 772 % in spot (funding 0.18 %/day eats more than the saved
+# friction; the 0.3 %/day reading: +477 %). Both verdicts are NON in
+# every regime; the bot itself stays long/cash spot.
+LEVERAGED_ADVICE = ("Leviers : marge 2x NON (+2603 % sur 10 ans vs "
+                    "+6772 % en spot, DD 76 %) ; short BTC1S NON "
+                    "(-93 %, 2 annees positives sur 9).")
+
+
 class DailyResult(BaseModel):
     status: str
     decision: str
@@ -34,11 +47,13 @@ class DailyResult(BaseModel):
     daily_distance_pct: float | None = None
     last_day: str | None = None
     daily_bars: int | None = None
-    # Regime age: context for a possible MANUAL decision, info only, never
-    # a short/margin recommendation (the bot itself stays long/cash spot).
+    # Regime age: context for a possible MANUAL decision. The leveraged
+    # advice line is an explicit verdict on BTC1S/margin, grounded in the
+    # 10y overlay backtests; the bot itself stays long/cash spot.
     days_in_regime: int | None = None
     prev_regime_days: int | None = None
     regime_since: str | None = None
+    leveraged_advice: str | None = None
     daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
     position_qty: float | None = None
     swing_signal: bool | None = None   # secondary H4 candidate, log only
@@ -77,7 +92,7 @@ class DailyRegime:
                     f"({dist:+.1f} %). Flat -> BUY signal "
                     f"(executor: btc-poll). {decision['reason']}. "
                     f"Fin d'un régime cash de {reg.get('prev_regime_days')} jours. "
-                    f"Info contexte, pas de conseil short/marge.")
+                    f"{LEVERAGED_ADVICE}")
             priority, tags = "default", "chart_with_upwards_trend"
         elif action == "SELL":
             title = "Bitpanda daily: GO CASH"
@@ -85,7 +100,7 @@ class DailyRegime:
                     f"({dist:+.1f} %). Position {qty:.8f} BTC -> SELL signal "
                     f"(executor: btc-poll). Fin d'un régime long de "
                     f"{reg.get('prev_regime_days')} jours. "
-                    f"Info contexte, pas de conseil short/marge.")
+                    f"{LEVERAGED_ADVICE}")
             priority, tags = "high", "chart_with_downwards_trend"
         elif action == "SKIP":
             title = "Bitpanda daily: evaluation blocked"
@@ -99,7 +114,7 @@ class DailyRegime:
                     f"Régime {'long' if reg.get('want_long') else 'cash'} "
                     f"depuis {reg.get('days_in_regime')} jours "
                     f"(flip le {reg.get('regime_since')}). "
-                    f"Info contexte, pas de conseil short/marge.")
+                    f"{LEVERAGED_ADVICE}")
             priority, tags = "low", "white_check_mark"
 
         notified = await notify(title, body, priority, tags)
@@ -118,6 +133,7 @@ class DailyRegime:
             days_in_regime=reg.get("days_in_regime"),
             prev_regime_days=reg.get("prev_regime_days"),
             regime_since=reg.get("regime_since"),
+            leveraged_advice=LEVERAGED_ADVICE,
             position_qty=qty or None,
             swing_signal=decision.get("swing_signal"),
             notified=delivered,

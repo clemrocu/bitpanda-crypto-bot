@@ -2277,6 +2277,174 @@ def simulate_short_v4(h4: list[dict], d1: list[dict], cfg,
     }
 
 
+# ------------------------------------------------------------------
+# v5: regime mirror - the exact inverse of the validated daily
+# ema200_filter long/cash strategy, applied to BTC1S (pre-registered
+# before any result was seen, zero added parameters, zero tuning).
+#
+# The v1-v4 studies tested flush-timed shorts with tight stops under a
+# bear regime gate. This one holds BTC1S for the WHOLE bear regime:
+# enter at the close of the first day close < EMA200(1D), exit at the
+# close of the first day close >= EMA200(1D). No stop, no TP, no time
+# limit - none of them exist in the long/cash strategy being mirrored.
+# All-in compounding mirrors the long side's all-in; the split and the
+# honest contamination disclosure live in the Knowledge pre-registration.
+# ------------------------------------------------------------------
+
+REGIME_MIRROR_VEHICLES = ("spot_short", "btc1s")
+REGIME_MIRROR_FEE_SIDE = 0.01      # 1 % per side (spot_short) / per leg out
+REGIME_MIRROR_FEE_NIGHT = 0.001    # 0.1 % per night on BTC1S
+
+
+def simulate_regime_mirror(d1: list[dict], cfg, *, vehicle: str = "btc1s",
+                           source: str = "yahoo_10y") -> dict[str, Any]:
+    """Mirror of simulate_daily(mode="ema200_filter"): hold the short
+    vehicle while close < EMA200(1D), cash otherwise, all-in compounded.
+
+    ``vehicle``:
+      "btc1s"      - the real product: 0 % entry, 1 % exit, 0.1 %/night,
+                     -1x daily NAV replication reset at 00:00 UTC. A
+                     daily close IS the 00:00 UTC boundary, so entry sets
+                     F = 1, p_ds = entry close (entering at a boundary
+                     skips that night's fee, the engine's convention);
+                     every later held day (exit day included, the
+                     night-accrual-before-close-cut engine order) rolls
+                     F by (2 - close/prev_close) * (1 - fee_night).
+      "spot_short" - hypothetical, NOT executable on Bitpanda spot:
+                     qty = equity / entry close, 1 % fee on the sold
+                     notional at entry, 1 % fee on the covering notional
+                     at exit, no nightly fee, no NAV decay. Isolates the
+                     signal quality from the vehicle's cost.
+    Account conventions copy simulate_daily exactly: closed-trade equity
+    compounds, open-position value is excluded from total_pnl but feeds
+    the daily MTM / max drawdown, EMA200 is seeded at the first close.
+    """
+    if vehicle not in REGIME_MIRROR_VEHICLES:
+        raise ValueError(f"unknown vehicle: {vehicle}")
+    fee_side = REGIME_MIRROR_FEE_SIDE
+    fee_night = REGIME_MIRROR_FEE_NIGHT
+    equity = cfg.max_notional_eur
+    peak = equity
+    max_dd = 0.0
+    ema200: float | None = None
+    pos: dict[str, Any] | None = None
+    episodes: list[dict[str, Any]] = []
+    in_market = 0
+    eq_list: list[float] = []
+
+    def exit_proceeds(p: dict[str, Any], price: float) -> float:
+        """Net cash if the position were closed at ``price`` right now.
+        btc1s: NAV value minus the 1 % sold-leg fee. spot_short: the
+        pre-registered sell-to-open / buy-to-cover formula (1 % fee on
+        the entry notional at the open, 1 % fee on the covering
+        notional at the cover), marked at ``price``."""
+        if vehicle == "btc1s":
+            return (p["notional"] * p["F"]
+                    * (2.0 - price / p["p_ds"]) * (1 - fee_side))
+        return (p["notional"] + p["qty"] * p["entry"] * (1 - fee_side)
+                - p["qty"] * price * (1 + fee_side))
+
+    def close_episode(exit_i: int, exit_price: float) -> None:
+        nonlocal equity, pos
+        proceeds = exit_proceeds(pos, exit_price)
+        notional = pos["notional"]
+        pnl = proceeds - notional
+        episodes.append({
+            "entry_ts": pos["entry_ts"], "exit_ts": d1[exit_i]["ts"],
+            "entry": round(pos["entry"], 2),
+            "exit": round(exit_price, 2),
+            "days": exit_i - pos["entry_i"],
+            "btc_move_pct": round(
+                (exit_price / pos["entry"] - 1) * 100, 2),
+            "product_ret_pct": round((proceeds / notional - 1) * 100, 2),
+            "pnl_eur": round(pnl, 2),
+            "pct": round(pnl / notional * 100, 3),
+        })
+        equity = proceeds
+        pos = None
+
+    for i, b in enumerate(d1):
+        c = float(b["close"])
+        ema200 = c if ema200 is None else (
+            c * (2.0 / 201.0) + ema200 * (1.0 - 2.0 / 201.0))
+        want = c < ema200
+        if (pos is not None and i > pos["entry_i"]
+                and vehicle == "btc1s"):
+            # daily close = the 00:00 UTC rollover: chain the day's -1x
+            # return and the nightly fee BEFORE any close-based exit
+            # (the audited engine's order), exit day included.
+            pos["F"] *= (2.0 - c / pos["p_ds"]) * (1 - fee_night)
+            pos["p_ds"] = c
+            # spot_short has no nightly chain: its P/L is marked below.
+        if pos is None and want:
+            if vehicle == "btc1s":
+                pos = {"entry_i": i, "entry_ts": b["ts"], "entry": c,
+                       "notional": equity, "F": 1.0, "p_ds": c}
+            else:
+                pos = {"entry_i": i, "entry_ts": b["ts"], "entry": c,
+                       "notional": equity,
+                       "qty": equity / c}   # short qty sold at entry
+        elif pos is not None and not want:
+            close_episode(i, c)
+        # MTM at this day's close: net of all frictions, the exact cash
+        # a close right now would return (simulate_daily's convention)
+        if pos is not None:
+            in_market += 1
+            mtm = exit_proceeds(pos, c)
+        else:
+            mtm = equity
+        peak = max(peak, mtm)
+        max_dd = max(max_dd, (peak - mtm) / peak)
+        eq_list.append(mtm)
+
+    open_pos: dict[str, Any] | None = None
+    if pos is not None:
+        last_c = float(d1[-1]["close"])
+        value = exit_proceeds(pos, last_c)
+        open_pos = {
+            "entry_ts": pos["entry_ts"], "entry": round(pos["entry"], 2),
+            "days": len(d1) - 1 - pos["entry_i"],
+            "value_mtm_eur": round(value, 2),
+            "unrealized_pnl_eur": round(value - pos["notional"], 2),
+        }
+    wins = [t for t in episodes if t["pnl_eur"] > 0]
+    yearly: dict[int, list[float]] = {}
+    for j, b in enumerate(d1):
+        yr = datetime.fromtimestamp(b["ts"], timezone.utc).year
+        if yr not in yearly:
+            yearly[yr] = [eq_list[j - 1] if j else eq_list[0], eq_list[j]]
+        yearly[yr][1] = eq_list[j]
+    days_total = max(1, (d1[-1]["ts"] - d1[0]["ts"]) / 86400) if d1 else 1
+    years_n = days_total / 365.0
+    return {
+        "vehicle": vehicle, "source": source,
+        "mode": "ema200_mirror",
+        "bars": len(d1),
+        "window_utc": [
+            datetime.fromtimestamp(d1[0]["ts"], timezone.utc).isoformat(),
+            datetime.fromtimestamp(d1[-1]["ts"], timezone.utc).isoformat(),
+        ] if d1 else None,
+        "budget_eur": cfg.max_notional_eur,
+        "sizing": "all_in_compounded",
+        "trades": len(episodes), "wins": len(wins),
+        "win_rate": round(len(wins) / len(episodes) * 100, 1)
+        if episodes else None,
+        "avg_hold_days": round(statistics.fmean(
+            [t["days"] for t in episodes]), 1) if episodes else None,
+        "total_pnl_eur": round(equity - cfg.max_notional_eur, 2),
+        "return_pct": round((equity / cfg.max_notional_eur - 1) * 100, 2),
+        "cagr_pct": round(((equity / cfg.max_notional_eur)
+                           ** (1 / years_n) - 1) * 100, 2) if years_n else None,
+        "max_dd_pct": round(max_dd * 100, 2),
+        "in_market_pct": round(in_market / max(1, len(d1)) * 100, 1),
+        "open_position": open_pos,
+        "yearly_mtm_pct": {str(k): round((v[1] / v[0] - 1) * 100, 1)
+                           for k, v in sorted(yearly.items())},
+        "split_period": _v3_split_stats(episodes),
+        "trade_log": episodes,
+    }
+
+
 async def fetch_h4_ohlcv_deep(cfg) -> tuple[list[dict], str]:
     """Deep H4 history for the v3 studies: the venue's full candle history
     (~4 years; the Fusion daily series starts 2022-12-27). No Yahoo
@@ -2488,6 +2656,19 @@ async def run_backtest(config: SessionConfig | None = None,
                                for m in FLUSH_LONG_MODES],
                 "short_v4": [simulate_short_v4(h4v3, d1v3, cfg, m)
                              for m in SHORT_V4_MODES],
+                # v5 regime mirror (BTC1S): the inverse of the validated
+                # daily ema200_filter long/cash, 2 vehicles x 2 windows,
+                # no new fetch (Yahoo 10y = the daily study's bars,
+                # Fusion daily = the parity section's bars).
+                "regime_mirror": (
+                    [simulate_regime_mirror(d1, cfg, vehicle=v,
+                                            source="yahoo_10y")
+                     for v in REGIME_MIRROR_VEHICLES]
+                    + ([simulate_regime_mirror(d1v3, cfg, vehicle=v,
+                                               source="fusion_daily")
+                        for v in REGIME_MIRROR_VEHICLES]
+                       if d1v3 is not None else [])
+                ),
             }
         else:
             v3 = {"error": f"insufficient history: h4={len(h4v3)} "

@@ -25,11 +25,8 @@ class BacktestResult(BaseModel):
     up_trend_pct: float | None = None
     up_trend_window_utc: list[str] | None = None
     raw_signals: int | None = None
-    raw_short_signals: int | None = None
     fee_side_base_pct: float | None = None
-    daily_move_stats: dict[str, Any] | None = None
     variants: list[dict[str, Any]] | None = None
-    intraday: list[dict[str, Any]] | None = None
     daily: list[dict[str, Any]] | None = None
     fusion_parity: dict[str, Any] | None = None
     error: str | None = None
@@ -55,9 +52,7 @@ class Backtest:
             up_trend_bars=out["up_trend_bars"], up_trend_pct=out["up_trend_pct"],
             up_trend_window_utc=out["up_trend_window_utc"],
             raw_signals=out["raw_signals"],
-            raw_short_signals=out["raw_short_signals"],
             fee_side_base_pct=out["fee_side_base_pct"],
-            daily_move_stats=out["daily_move_stats"],
-            variants=out["variants"], intraday=out["intraday"],
+            variants=out["variants"],
             daily=out["daily"], fusion_parity=out.get("fusion_parity"),
         )

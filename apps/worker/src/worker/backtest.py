@@ -2446,7 +2446,253 @@ def simulate_regime_mirror(d1: list[dict], cfg, *, vehicle: str = "btc1s",
 
 
 # ------------------------------------------------------------------
-# v6 phase A: DESIGN diagnostic - what separated the regime mirror's
+# v6: deep-bear session short (BTC1S) - Clement's constraints after
+# the v5 NO-GO, gates chosen from the v6 phase-A diagnostic and
+# pre-registered BEFORE any v6 run. Multi-week holding excluded;
+# a trade that is net-losing after open/close fees is closed at the
+# 20:00 UTC close (last close before the 00:00 UTC reset) and pays
+# ZERO nightly fees. Entries happen at 00:00 UTC closes (night 0 is
+# free), only on red days passing the three daily gates.
+# ------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ShortSpecV6:
+    warmup_days: int = 200     # daily bars before the gates are trusted
+    slope_days: int = 20        # EMA200 slope window (gate 2)
+    dd_gate: float = 0.20       # min drawdown from the running max close
+    tp1_frac: float = 0.05
+    tp2_frac: float = 0.09
+    cat_min: float = 0.035
+    cat_atr_mult: float = 1.5
+    cat_max: float = 0.04
+    max_nights: int = 8
+    risk_frac: float = 0.02
+    worst_loss_frac: float = 0.053
+    notional_cap: float = 50.0
+    fee_out: float = 0.01
+    fee_night: float = 0.001
+
+
+def _v6_daily_gates(d1: list[dict], sp: ShortSpecV6) -> tuple[list[dict], dict[int, int]]:
+    """Daily gate state for the v6 study: EMA200 (seeded at the first
+    close, same as simulate_daily), 20-day slope, drawdown from the
+    running max close, red-day flag. Returns the per-day state list
+    and a {day_ts: index} map."""
+    out: list[dict] = []
+    day_by_ts: dict[int, int] = {}
+    ema: float | None = None
+    emas: list[float] = []
+    max_c = float(d1[0]["close"]) if d1 else 0.0
+    for j, b in enumerate(d1):
+        c = float(b["close"])
+        ema = c if ema is None else c * (2.0 / 201.0) + ema * (1 - 2.0 / 201.0)
+        emas.append(ema)
+        max_c = max(max_c, c)
+        slope_ok = (j >= sp.slope_days and ema <= emas[j - sp.slope_days])
+        dd_ok = (c / max_c - 1) <= -sp.dd_gate
+        out.append({
+            "bear": c < ema,
+            "slope_ok": slope_ok,
+            "slope20_pct": (ema / emas[j - sp.slope_days] - 1) * 100
+            if j >= sp.slope_days else None,
+            "dd_ok": dd_ok,
+            "gate": (j >= sp.warmup_days and c < ema and slope_ok and dd_ok),
+            "red": j >= 1 and c < float(d1[j - 1]["close"]),
+            "close": c, "ema": ema, "dd_pct": (c / max_c - 1) * 100,
+        })
+        day_by_ts[int(b["ts"])] = j
+    return out, day_by_ts
+
+
+def _v6_finalize(trades: list, pos: dict, b: dict, i: int) -> None:
+    """Record the completed v6 trade once all legs are closed."""
+    pnl = pos["cash_after"] - pos["cash_before"]
+    trades.append({
+        "entry_ts": pos["entry_ts"], "exit_ts": b["ts"],
+        "entry": round(pos["E"], 2), "regime": pos["regime"],
+        "gate_dist_ema200_pct": round(pos["gate_dist"], 2),
+        "gate_slope20_pct": round(pos["gate_slope"], 3),
+        "gate_dd_pct": round(pos["gate_dd"], 2),
+        "cat": round(pos["cat"], 2),
+        "nights": pos["nights"], "bars_held": i - pos["entry_i"],
+        "notional_eur": round(pos["notional"], 2),
+        "legs": {"leg1": pos["leg1"], "leg2": pos["leg2"]},
+        "pnl_eur": round(pnl, 2),
+        "pct_on_notional": round(pnl / pos["notional"] * 100, 3),
+    })
+
+
+def simulate_short_v6(h4: list[dict], d1: list[dict], cfg,
+                      spec: ShortSpecV6 | None = None) -> dict[str, Any]:
+    """One pass of the pre-registered v6 deep-bear session short."""
+    sp = spec or ShortSpecV6()
+    gates, day_by_ts = _v6_daily_gates(d1, sp)
+    ind = ShortH4()
+    cash = cfg.max_notional_eur
+    peak = cash
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    diag = {"midnight_checks": 0, "entries": 0, "regime_rejects": 0,
+            "slope_rejects": 0, "dd_rejects": 0, "red_rejects": 0}
+    eq_points: list[tuple[int, float]] = []
+    first_trade_i: int | None = None
+
+    def open_share(p: dict) -> float:
+        return sum(p["leg_share"][leg] for leg in ("leg1", "leg2")
+                   if p[f"{leg}_open"])
+
+    def open_legs(p: dict) -> tuple[str, ...]:
+        return tuple(l for l in ("leg1", "leg2") if p[f"{l}_open"])
+
+    for i, b in enumerate(h4):
+        if i and h4[i - 1]["ts"] % SHORT_DAY == 72000:
+            prev = h4[i - 1]
+            eqv = cash
+            if pos is not None:
+                eqv = pos["cash_after"] + pos["notional"] * open_share(pos) \
+                    * _nav_factor(pos, prev["close"])
+            peak = max(peak, eqv)
+            max_dd = max(max_dd, (peak - eqv) / peak if peak else 0.0)
+            eq_points.append((prev["ts"], eqv))
+
+        ind.update(b)
+
+        if pos is not None:
+            # 1. catastrophe wick stop (v1-v4 formula)
+            if b["high"] >= pos["cat"] and open_share(pos) > 0:
+                _v2_exit(pos, b, pos["cat"], "cat", sp, open_legs(pos))
+            else:
+                # 2. staggered TP wicks: -5 % sells half, -9 % the rest
+                if pos["leg1_open"] and b["low"] <= pos["tp1"]:
+                    _v2_exit(pos, b, pos["tp1"], "tp1", sp, ("leg1",))
+                if pos["leg2_open"] and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg2",))
+                if pos["leg1_open"] and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg1",))
+                # 3. loser-close at the 20:00 UTC close (the 16:00->20:00
+                #    bar, ts mod 86400 == 57600: the LAST close before
+                #    the 00:00 UTC reset): the trade net (realized legs
+                #    + open MTM after exit fees) below zero -> close
+                #    everything NOW, before the nightly fee window.
+                #    Zero night fees on this trade.
+                if open_share(pos) > 0 and b["ts"] % SHORT_DAY == 57600:
+                    f = max(_nav_factor(pos, b["close"]), 0.0)
+                    open_mtm = (pos["notional"] * open_share(pos)
+                                * f * (1 - sp.fee_out))
+                    if pos["cash_after"] - pos["cash_before"] + open_mtm < 0:
+                        _v2_exit(pos, b, b["close"], "loser_close", sp,
+                                 open_legs(pos))
+            # 4. night accrual at the 00:00 UTC reset + time stop
+            if open_share(pos) > 0 and b["ts"] % SHORT_DAY == 72000:
+                pos["F"] *= (2.0 - b["close"] / pos["p_ds"])
+                pos["F"] *= (1 - sp.fee_night)
+                pos["nights"] += 1
+                pos["p_ds"] = b["close"]
+                if pos["nights"] >= sp.max_nights:
+                    _v2_exit(pos, b, b["close"], "time", sp, open_legs(pos))
+            if open_share(pos) <= 0:
+                cash = pos["cash_after"]
+                _v6_finalize(trades, pos, b, i)
+                pos = None
+            continue
+
+        # ---- idle: entry only at 00:00 UTC closes -------------------
+        if b["ts"] % SHORT_DAY != 72000:
+            continue
+        j = day_by_ts.get(b["ts"] - 72000)
+        if j is None:
+            continue
+        g = gates[j]
+        diag["midnight_checks"] += 1
+        if not g["bear"]:
+            diag["regime_rejects"] += 1
+            continue
+        if not g["slope_ok"]:
+            diag["slope_rejects"] += 1
+            continue
+        if not g["dd_ok"]:
+            diag["dd_rejects"] += 1
+            continue
+        if not g["red"]:
+            diag["red_rejects"] += 1
+            continue
+        # all gates pass on a red day: enter at this midnight close
+        e = float(b["close"])
+        atr4 = ind.atr() or 0.0
+        cat_frac = min(max(sp.cat_min, sp.cat_atr_mult * atr4 / e)
+                       if e > 0 else sp.cat_min, sp.cat_max)
+        notional = min(sp.risk_frac * cash / sp.worst_loss_frac,
+                       sp.notional_cap, cash)
+        pos = {
+            "mode": "v6", "E": e, "entry_ts": b["ts"], "entry_i": i,
+            "regime": "bear",
+            "gate_dist": (g["close"] / g["ema"] - 1) * 100,
+            "gate_slope": g["slope20_pct"],
+            "gate_dd": g["dd_pct"],
+            "notional": notional, "cash_before": cash,
+            "cash_after": cash - notional,
+            "cat": e * (1 + cat_frac),
+            "tp1": e * (1 - sp.tp1_frac), "tp2": e * (1 - sp.tp2_frac),
+            "leg_share": {"leg1": 0.5, "leg2": 0.5},
+            "leg1_open": True, "leg2_open": True,
+            "leg1": None, "leg2": None,
+            "nights": 0,
+            "p_ds": e, "F": 1.0,
+        }
+        diag["entries"] += 1
+        if first_trade_i is None:
+            first_trade_i = i
+
+    if pos is not None and open_share(pos) > 0:
+        legs = open_legs(pos)
+        _v2_exit(pos, h4[-1], h4[-1]["close"], "end_of_data", sp, legs)
+        cash = pos["cash_after"]
+        _v6_finalize(trades, pos, h4[-1], len(h4) - 1)
+        pos = None
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    yearly: dict[str, list[float]] = {}
+    for ts, v in eq_points:
+        yr = str(datetime.fromtimestamp(ts, timezone.utc).year)
+        if yr not in yearly:
+            yearly[yr] = [v, v]
+        yearly[yr][1] = v
+    exits: dict[str, int] = {}
+    for t in trades:
+        for leg in (t["legs"]["leg1"], t["legs"]["leg2"]):
+            if leg:
+                exits[leg["reason"]] = exits.get(leg["reason"], 0) + 1
+    return {
+        "mode": "deep_bear_session_short",
+        "budget_eur": cfg.max_notional_eur,
+        "sizing": "risk_2pct_capped_50",
+        "h4_bars": len(h4), "daily_bars": len(d1),
+        "trading_start_utc": (
+            datetime.fromtimestamp(
+                h4[first_trade_i]["ts"], timezone.utc).isoformat()
+            if first_trade_i is not None else None),
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "total_pnl_eur": round(cash - cfg.max_notional_eur, 2),
+        "return_pct": round((cash / cfg.max_notional_eur - 1) * 100, 2),
+        "max_dd_pct": round(max_dd * 100, 2),
+        "avg_nights": round(statistics.fmean(
+            [t["nights"] for t in trades]), 2) if trades else None,
+        "avg_pnl_eur": round(statistics.fmean(
+            [t["pnl_eur"] for t in trades]), 2) if trades else None,
+        "avg_pct_on_notional": round(statistics.fmean(
+            [t["pct_on_notional"] for t in trades]), 3) if trades else None,
+        "exits": exits,
+        "yearly_mtm_pct": {k: round((v[1] / v[0] - 1) * 100, 1)
+                           for k, v in sorted(yearly.items())},
+        "diagnostics": diag,
+        "split_period": _v3_split_stats(trades),
+        "trade_log": trades,
+    }
+
+
+
 # three big bear-market wins (2018, 2022, 2025-26, all >= 100 days)
 # from the whipsaw losses. Descriptive ONLY: this table is consulted
 # BEFORE the v6 gates are chosen and pre-registered in the Knowledge.
@@ -2828,6 +3074,10 @@ async def run_backtest(config: SessionConfig | None = None,
                         for v in REGIME_MIRROR_VEHICLES]
                        if d1v3 is not None else [])
                 ),
+                # v6 phase B: the pre-registered deep-bear session
+                # short, on the deep venue H4 history; gates computed
+                # on the long Yahoo daily series (converged EMA200).
+                "short_v6": simulate_short_v6(h4v3, d1, cfg),
                 # v6 phase A: design diagnostic of the mirror's bear
                 # episodes (descriptive, consulted BEFORE the v6 gates
                 # are chosen and pre-registered).

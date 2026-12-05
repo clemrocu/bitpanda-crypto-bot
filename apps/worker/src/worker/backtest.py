@@ -10,6 +10,17 @@ Fidelity: the incremental EMA/ATR recomputations are mathematically identical
 to strategy.ema/strategy.atr applied to the growing prefix of bars; the
 activity validates this against the real functions on sampled bars before
 trusting the simulation, and returns an error instead of results otherwise.
+
+Leveraged token model (Bitpanda Leverage, e.g. BTC2L / BTC1S): the tokens
+are CFDs with a DAILY re-leverage. Between two UTC midnights the token NAV
+moves k x the underlying move measured from the previous day close (k = +2
+for 2x Long, -1 for 1x Short); each midnight crossed charges a financing fee
+(day_fee, fraction of NAV: the helpdesk grid is 0.1 %/day of the leveraged
+notional, i.e. 0.2 %/day of NAV for 2L and 0.1 %/day for 1S); entry costs 0,
+exit costs 1 % (helpdesk grid; the token pages also display a "frais de
+nuit 10 %" reading, run as a benign sensitivity). The simulation keeps
+signal, stop, TP and time exits on the UNDERLYING (how the bot would drive
+the position) and only re-prices the P/L through the token NAV.
 """
 
 import statistics
@@ -72,6 +83,10 @@ class Indicators:
         return self._atr if len(self.trs) >= self.atr_period else None
 
 
+def _day_id(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+
+
 def _signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
     """strategy._signal_on(bars[:i+1]) evaluated incrementally."""
     if i + 1 < 210:
@@ -106,20 +121,65 @@ def _signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
     return {"entry": entry, "stop": stop, "tp": entry + cfg.tp_r_multiple * dist}
 
 
+def _short_signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
+    """Bearish mirror of _signal_at: H4 downtrend (EMA 20 < 50 < 200), rally
+    INTO the EMA20 zone, rejection candle. Entry at the close, structural
+    stop above the swing high, mirrored distance bounds. Study-only variant
+    for the BTC1S (1x short token) question; the live strategy stays long
+    only."""
+    if i + 1 < 210:
+        return None
+    e20, e50, e200 = ind.e[20], ind.e[50], ind.e[200]
+    last = bars[i]
+    if not (e20 < e50 < e200 and last["close"] < e200):
+        return None
+    a = ind.atr()
+    if a is None or a <= 0:
+        return None
+    far, near = e20 + cfg.zone_atr * a, e20 - cfg.touch_atr * a
+    window = bars[i - 2: i + 1]
+    if not any(b["high"] >= near for b in window):
+        return None
+    if any(b["close"] > far for b in window):
+        return None
+    prev = bars[i - 1]
+    down_candle = last["close"] < last["open"] and last["close"] < prev["close"]
+    rng = (last["high"] - last["low"]) or 1e-12
+    close_pos = (last["close"] - last["low"]) / rng
+    if not (down_candle and close_pos <= 0.4):
+        return None
+    entry = last["close"]
+    swing = bars[i - cfg.swing_bars + 1: i + 1]
+    stop = max(b["high"] for b in swing) + cfg.stop_atr * a
+    dist = stop - entry
+    if dist <= 0 or dist > cfg.max_stop_frac * entry:
+        return None
+    if dist < max(cfg.min_stop_frac * entry, 1.5 * a):
+        return None
+    return {"entry": entry, "stop": stop}
+
+
 # ------------------------------------------------------------------
 # simulation
 # ------------------------------------------------------------------
 def simulate(bars: list[dict], cfg, *, fee_side: float,
-             tp_r: float, trail: bool = False, macro: bool = False) -> dict[str, Any]:
+             tp_r: float, trail: bool = False, macro: bool = False,
+             token: str | None = None, short: bool = False,
+             day_fee: float = 0.0, exit_fee: float = 0.01) -> dict[str, Any]:
     """One pass of the strategy over closed H4 bars, oldest first.
 
     Fills: stop/TP are checked against each bar's OHLC (gap opens respected,
-    stop assumed first inside a bar); entry at the signal bar close, entry and
-    exit both pay ``fee_side`` friction (0.99 % fee class + basis margin).
+    stop assumed first inside a bar); entry at the signal bar close. Spot
+    mode: entry and exit both pay ``fee_side`` friction (0.99 % fee class +
+    basis margin). Token mode (``token`` "2L"/"1S", Bitpanda Leverage CFD):
+    0 % entry fee, ``exit_fee`` on close, ``day_fee`` of NAV per UTC midnight
+    crossed, daily re-leverage (NAV compounds k x the underlying day return).
+    Short mode (``short``) trades the bearish mirror signal on the 1S token.
     Guardrails: cooldown after each sell, 48 h pause after 2 consecutive
-    losses, 1 buy per day. LONG ONLY, all-in, budget compounded.
-    ``trail``: no fixed TP, exit when a bar closes under the EMA20.
+    losses, 1 buy per day. All-in, budget compounded.
+    ``trail``: no fixed TP, exit when a bar closes back through the EMA20.
     """
+    k = {"2L": 2.0, "1S": -1.0}.get(token) if token else None
     ind = Indicators(cfg.atr_period)
     equity = cfg.max_notional_eur
     peak = equity
@@ -137,26 +197,52 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
         ind.update(b, bars[i - 1]["close"] if i else None)
         if pos is not None:
             in_market_bars += 1
+            if token:
+                dj = _day_id(b["ts"])
+                if dj != pos["day"]:
+                    pos["nav"] *= (1 - day_fee)
+                    pos["ref"] = bars[i - 1]["close"]
+                    pos["day"] = dj
             exit_price = reason = None
-            if b["open"] <= pos["stop"]:
-                exit_price, reason = b["open"], "stop"
-            elif b["low"] <= pos["stop"]:
-                exit_price, reason = pos["stop"], "stop"
-            elif pos["tp"] is not None and b["open"] >= pos["tp"]:
-                exit_price, reason = b["open"], "tp"
-            elif pos["tp"] is not None and b["high"] >= pos["tp"]:
-                exit_price, reason = pos["tp"], "tp"
-            elif trail and b["close"] < ind.e[20] and i > pos["bar"]:
-                exit_price, reason = b["close"], "trail"
-            elif b["ts"] - pos["ts"] > cfg.max_holding_days * 86400:
+            if short:
+                if b["open"] >= pos["stop"]:
+                    exit_price, reason = b["open"], "stop"
+                elif b["high"] >= pos["stop"]:
+                    exit_price, reason = pos["stop"], "stop"
+                elif pos["tp"] is not None and b["open"] <= pos["tp"]:
+                    exit_price, reason = b["open"], "tp"
+                elif pos["tp"] is not None and b["low"] <= pos["tp"]:
+                    exit_price, reason = pos["tp"], "tp"
+                elif trail and b["close"] > ind.e[20] and i > pos["bar"]:
+                    exit_price, reason = b["close"], "trail"
+            else:
+                if b["open"] <= pos["stop"]:
+                    exit_price, reason = b["open"], "stop"
+                elif b["low"] <= pos["stop"]:
+                    exit_price, reason = pos["stop"], "stop"
+                elif pos["tp"] is not None and b["open"] >= pos["tp"]:
+                    exit_price, reason = b["open"], "tp"
+                elif pos["tp"] is not None and b["high"] >= pos["tp"]:
+                    exit_price, reason = pos["tp"], "tp"
+                elif trail and b["close"] < ind.e[20] and i > pos["bar"]:
+                    exit_price, reason = b["close"], "trail"
+            if exit_price is None and b["ts"] - pos["ts"] > cfg.max_holding_days * 86400:
                 exit_price, reason = b["close"], "time"
             if exit_price is not None:
-                qty = pos["qty"]
-                proceeds = qty * exit_price * (1 - fee_side)
+                if token:
+                    nav_exit = pos["nav"] * (1 + k * (exit_price / pos["ref"] - 1))
+                    proceeds = pos["cost"] * nav_exit * (1 - exit_fee)
+                else:
+                    qty = pos["qty"]
+                    proceeds = qty * exit_price * (1 - fee_side)
                 equity = proceeds
                 pnl = proceeds - pos["cost"]
-                r = (exit_price - pos["entry"]) / (pos["entry"] - pos["stop"]) \
-                    if pos["entry"] != pos["stop"] else 0.0
+                if short:
+                    r = (pos["entry"] - exit_price) / (pos["stop"] - pos["entry"]) \
+                        if pos["stop"] != pos["entry"] else 0.0
+                else:
+                    r = (exit_price - pos["entry"]) / (pos["entry"] - pos["stop"]) \
+                        if pos["entry"] != pos["stop"] else 0.0
                 trades.append({
                     "entry_ts": pos["ts"], "exit_ts": b["ts"],
                     "entry": round(pos["entry"], 2), "exit": round(exit_price, 2),
@@ -173,26 +259,41 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 last_sell_ts = b["ts"]
                 pos = None
             else:
-                mtm = pos["qty"] * b["close"] * (1 - fee_side)
+                if token:
+                    nav_mtm = pos["nav"] * (1 + k * (b["close"] / pos["ref"] - 1))
+                    mtm = pos["cost"] * nav_mtm * (1 - exit_fee)
+                else:
+                    mtm = pos["qty"] * b["close"] * (1 - fee_side)
                 peak = max(peak, mtm)
                 max_dd = max(max_dd, (peak - mtm) / peak)
         else:
-            sig = _signal_at(bars, i, ind, cfg)
+            sig = _short_signal_at(bars, i, ind, cfg) if short \
+                else _signal_at(bars, i, ind, cfg)
             if macro and not ind.macro_up():
                 sig = None
             can = (sig is not None and b["ts"] > paused_until
                    and b["ts"] - last_sell_ts >= cfg.cooldown_after_sell_hours * 3600)
-            day = datetime.fromtimestamp(b["ts"], timezone.utc).date().isoformat()
+            day = _day_id(b["ts"])
             if can and day == last_buy_date:
                 can = False
             if can:
                 if start_i == 0:
                     start_i = i
-                cost = equity  # all-in, friction on entry
-                qty = cost / (sig["entry"] * (1 + fee_side))
-                tp = None if trail else sig["entry"] + tp_r * (sig["entry"] - sig["stop"])
-                pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
-                       "stop": sig["stop"], "tp": tp, "qty": qty, "cost": cost}
+                cost = equity  # all-in
+                if short:
+                    dist = sig["stop"] - sig["entry"]
+                    tp = None if trail else sig["entry"] - tp_r * dist
+                else:
+                    dist = sig["entry"] - sig["stop"]
+                    tp = None if trail else sig["entry"] + tp_r * dist
+                if token:
+                    pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
+                           "stop": sig["stop"], "tp": tp, "cost": cost,
+                           "nav": 1.0, "ref": sig["entry"], "day": day}
+                else:
+                    qty = cost / (sig["entry"] * (1 + fee_side))
+                    pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
+                           "stop": sig["stop"], "tp": tp, "qty": qty, "cost": cost}
                 last_buy_date = day
                 peak = max(peak, equity)
     bh = 0.0
@@ -201,6 +302,9 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
     wins = [t for t in trades if t["pnl_eur"] > 0]
     return {
         "tp_r": tp_r, "trail": trail, "macro": macro,
+        "token": token, "short": short,
+        "day_fee_pct": round(day_fee * 100, 4) if token else None,
+        "exit_fee_pct": round(exit_fee * 100, 2) if token else None,
         "fee_side_pct": round(fee_side * 100, 2),
         "trades": len(trades), "wins": len(wins),
         "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
@@ -258,6 +362,7 @@ async def run_backtest(config: SessionConfig | None = None,
     faithful = True
     up_bars = 0
     raw_signals = 0
+    raw_short_signals = 0
     first_up = last_up = None
     for i, b in enumerate(h4):
         run.update(b, h4[i - 1]["close"] if i else None)
@@ -269,6 +374,8 @@ async def run_backtest(config: SessionConfig | None = None,
                 last_up = b["ts"]
             if _signal_at(h4, i, run, cfg) is not None:
                 raw_signals += 1
+            if _short_signal_at(h4, i, run, cfg) is not None:
+                raw_short_signals += 1
         if i not in samples:
             continue
         prefix = h4[: i + 1]
@@ -292,6 +399,20 @@ async def run_backtest(config: SessionConfig | None = None,
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0, macro=True))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0, macro=True))
+    # Bitpanda Leverage tokens (BTC2L on the same long signals, BTC1S on the
+    # bearish mirror signals). Helpdesk grid: 0 % entry, 1 % exit, daily
+    # financing 0.1 % of the leveraged notional (0.2 %/day of NAV for 2L,
+    # 0.1 %/day for 1S). "page" sensitivity: the token price pages display
+    # "frais de nuit 10 %" (read as 10 % p.a. of NAV) — the benign bound.
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             token="2L", day_fee=0.002, exit_fee=0.01))
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             token="1S", short=True, day_fee=0.001, exit_fee=0.01))
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             token="2L", day_fee=0.10 / 365, exit_fee=0.01))
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             token="1S", short=True, day_fee=0.10 / 365,
+                             exit_fee=0.01))
     return {
         "bars": len(h4),
         "window_utc": [
@@ -305,6 +426,7 @@ async def run_backtest(config: SessionConfig | None = None,
             datetime.fromtimestamp(last_up, timezone.utc).isoformat(),
         ] if first_up is not None else None),
         "raw_signals": raw_signals,
+        "raw_short_signals": raw_short_signals,
         "fee_side_base_pct": round(fee_side * 100, 2),
         "variants": variants,
     }

@@ -198,13 +198,26 @@ def _token_level(price: float, dc: float, k: float) -> float:
     return 1.0 + k * (price / dc - 1.0)
 
 
+# Bitpanda Margin Trading fee grid (helpdesk, positions opened after
+# 08 July 2026): 0 % opening, funding 0.03 % of the BORROWED amount per 4 h
+# (tier 1 = days 1-60; every hold here is <= 21 days so tier 1 always
+# applies), closing 0.3 % of the position value, liquidation ~1 % when the
+# margin level (position value / (borrowed + accrued fees)) falls under
+# ~105-110 %. LONG only: SHORT returns 422 on the public API.
+MARGIN_FUNDING_4H = 0.0003
+MARGIN_CLOSE = 0.003
+MARGIN_LIQ_LEVEL = 1.10
+
+
 # ------------------------------------------------------------------
 # simulation (multi-day holds on H4 bars)
 # ------------------------------------------------------------------
 def simulate(bars: list[dict], cfg, *, fee_side: float,
              tp_r: float, trail: bool = False, macro: bool = False,
              token: str | None = None, short: bool = False,
-             day_fee: float = 0.0, exit_fee: float = 0.01) -> dict[str, Any]:
+             day_fee: float = 0.0, exit_fee: float = 0.01,
+             margin_lev: float | None = None,
+             margin_funding_4h: float = MARGIN_FUNDING_4H) -> dict[str, Any]:
     """One pass of the strategy over closed H4 bars, oldest first.
 
     Fills: stop/TP are checked against each bar's OHLC (gap opens respected,
@@ -214,11 +227,21 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
     exact daily-rebalance NAV (see module docstring), 0 % entry fee,
     ``exit_fee`` on close, ``day_fee`` of NAV per UTC midnight crossed.
     Short mode (``short``) trades the bearish mirror signal on the 1S token.
+    Margin mode (``margin_lev`` 2..10, Bitpanda Margin Trading, LONG only):
+    real leveraged spot, 0 % opening, funding 0.03 %/4 h of the borrowed
+    amount accrued per H4 bar held (added to the debt), closing 0.3 % of the
+    position value, forced liquidation (collateral fully lost) when the
+    margin level at the bar low drops under MARGIN_LIQ_LEVEL.
     Guardrails: cooldown after each sell, 48 h pause after 2 consecutive
     losses, 1 buy per day. All-in, budget compounded.
     ``trail``: no fixed TP, exit when a bar closes back through the EMA20.
     """
     k = {"2L": 2.0, "1S": -1.0}.get(token) if token else None
+    if margin_lev is not None:
+        if short:
+            raise ValueError("Bitpanda margin trading is LONG only")
+        if token:
+            raise ValueError("token and margin modes are exclusive")
     pdc = _prev_day_closes(bars) if token else None
     ind = Indicators(cfg.atr_period)
     equity = cfg.max_notional_eur
@@ -247,8 +270,20 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                     pos["nav"] *= (1 - day_fee)
                     pos["ref"] = bars[i - 1]["close"]
                     pos["day"] = dj
+            margin_liq = False
+            if margin_lev is not None:
+                # funding accrues per 4 h bar held, on the borrowed amount,
+                # added to the debt (not deducted from the collateral)
+                pos["fees"] += margin_funding_4h * pos["borrowed"]
+                v_low = margin_lev * pos["cost"] * (b["low"] / pos["entry"])
+                if v_low / (pos["borrowed"] + pos["fees"]) < MARGIN_LIQ_LEVEL:
+                    margin_liq = True
             exit_price = reason = None
-            if short:
+            if margin_liq:
+                # forced liquidation at the bar low: the collateral (and the
+                # 1 % liquidation fee) is gone
+                exit_price, reason = b["low"], "liq"
+            elif short:
                 if b["open"] >= pos["stop"]:
                     exit_price, reason = b["open"], "stop"
                 elif b["high"] >= pos["stop"]:
@@ -281,6 +316,15 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                                                         pos["ref"], k)
                     factor = max(nav_exit, 0.0) * (1 - exit_fee)
                     proceeds = pos["cost"] * factor
+                elif margin_lev is not None:
+                    if reason == "liq":
+                        proceeds = 0.0
+                    else:
+                        v = (margin_lev * pos["cost"]
+                             * (exit_price / pos["entry"]))
+                        proceeds = (v - pos["borrowed"] - pos["fees"]
+                                    - MARGIN_CLOSE * v)
+                        proceeds = max(proceeds, 0.0)
                 else:
                     qty = pos["qty"]
                     proceeds = qty * exit_price * (1 - fee_side)
@@ -312,6 +356,12 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                     nav_mtm = pos["nav"] * _token_level(b["close"],
                                                         pos["ref"], k)
                     mtm = pos["cost"] * max(nav_mtm, 0.0) * (1 - exit_fee)
+                elif margin_lev is not None:
+                    v = (margin_lev * pos["cost"]
+                         * (b["close"] / pos["entry"]))
+                    mtm = (v - pos["borrowed"] - pos["fees"]
+                           - MARGIN_CLOSE * v)
+                    mtm = max(mtm, 0.0)
                 else:
                     mtm = pos["qty"] * b["close"] * (1 - fee_side)
                 peak = max(peak, mtm)
@@ -348,6 +398,12 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                                    "entry": sig["entry"], "stop": sig["stop"],
                                    "tp": tp, "cost": cost, "nav0": nav0,
                                    "nav": 1.0 / nav0, "ref": ref, "day": day}
+                elif margin_lev is not None:
+                    new_pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
+                               "stop": sig["stop"], "tp": tp, "cost": cost,
+                               "lev": margin_lev,
+                               "borrowed": cost * (margin_lev - 1.0),
+                               "fees": 0.0}
                 else:
                     qty = cost / (sig["entry"] * (1 + fee_side))
                     new_pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
@@ -368,6 +424,9 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
         "token": token, "short": short,
         "day_fee_pct": round(day_fee * 100, 4) if token else None,
         "exit_fee_pct": round(exit_fee * 100, 2) if token else None,
+        "margin_lev": margin_lev,
+        "margin_funding_4h_pct": round(margin_funding_4h * 100, 4)
+        if margin_lev is not None else None,
         "fee_side_pct": round(fee_side * 100, 2),
         "trades": len(trades), "wins": len(wins),
         "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
@@ -377,7 +436,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
         "max_dd_pct": round(max_dd * 100, 2),
         "in_market_pct": round(in_market_bars / max(1, len(bars) - 210) * 100, 1),
         "exits": {r: sum(1 for t in trades if t["reason"] == r)
-                  for r in ("stop", "tp", "time", "trail")},
+                  for r in ("stop", "tp", "time", "trail", "liq")},
         "buyhold_pct_gross": round(bh, 2),
         "first_signal_bar": start_i or None,
         "trade_log": trades,
@@ -389,7 +448,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
 # midnight: no nightly financing fee, 0 % entry + 1 % exit friction)
 # ------------------------------------------------------------------
 INTRADAY_MODES = ("base2L", "base1S", "trend2L", "trend1S", "trendboth",
-                  "orb2L", "orb1S", "orbboth")
+                  "orb2L", "orb1S", "orbboth", "marg2x")
 
 
 def _h4_regime(h4: list[dict], ind: Indicators, p4: list, ts_day_start: int,
@@ -427,6 +486,9 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
                       hourly close beyond the range edge (hours 4..20),
                       stop at the range midpoint, forced flat at hour 22
       orbboth        first breakout direction of the day wins
+      marg2x         2x MARGIN (real leveraged spot, not a token) long every
+                      day hour 0 -> hour 22: 0 % opening, funding 0.03 %/4 h
+                      of the borrowed part, 0.3 % closing fee
 
     Token P/L: exact daily-rebalance NAV relative to the previous day close
     (see module docstring); exit pays ``exit_fee``; the 50 % margin close is
@@ -477,6 +539,8 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
             k_dir = -1.0 if dn else None
         elif mode == "trendboth":
             k_dir = 2.0 if up else (-1.0 if dn else None)
+        elif mode == "marg2x":
+            k_dir = 2.0
         else:  # opening-range breakout modes
             k_dir = None
         entry = exit_price = stop = None
@@ -539,15 +603,26 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
         if entry is None or exit_price is None:
             dc_prev = day_bars[-1]["close"]
             continue
-        n0 = _token_open_nav(entry, dc, k_eff)
-        # first day of the window: no re-leverage reference yet -> the
-        # token NAV is by convention flat (same None convention as n0).
-        nx = _token_level(exit_price, dc, k_eff) if dc is not None else 1.0
-        r = (nx / n0 - 1.0) if abs(n0) > 1e-9 else -1.0
-        if abs(n0) > 1e-9 and nx / n0 <= 0.5:
-            mco += 1  # token NAV halved from entry: margin-close territory
         cost = min(equity, day_cap)
-        proceeds = cost * (1 + r) * (1 - exit_fee)
+        if mode.startswith("marg"):
+            # margin (real leveraged spot): funding on the borrowed part
+            # prorated per held hour; closing fee on the position value
+            u = exit_price / entry - 1.0
+            v = k_eff * (1.0 + u)  # position value per unit of collateral
+            funding = (MARGIN_FUNDING_4H * (k_eff - 1.0)
+                       * (exit_hour - entry_hour) / 4.0)
+            rr = v - (k_eff - 1.0) - funding - MARGIN_CLOSE * v
+            r = max(rr - 1.0, -1.0)
+            proceeds = cost * (1.0 + r)
+        else:
+            n0 = _token_open_nav(entry, dc, k_eff)
+            # first day of the window: no re-leverage reference yet -> the
+            # token NAV is by convention flat (same None convention as n0).
+            nx = _token_level(exit_price, dc, k_eff) if dc is not None else 1.0
+            r = (nx / n0 - 1.0) if abs(n0) > 1e-9 else -1.0
+            if abs(n0) > 1e-9 and nx / n0 <= 0.5:
+                mco += 1  # token NAV halved from entry: margin-close territory
+            proceeds = cost * (1 + r) * (1 - exit_fee)
         equity = equity - cost + proceeds
         pnl = proceeds - cost
         trades.append({
@@ -694,6 +769,17 @@ async def run_backtest(config: SessionConfig | None = None,
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
                              token="1S", short=True, day_fee=0.10 / 365,
                              exit_fee=0.01))
+    # Bitpanda Margin Trading (real leveraged spot, LONG only, API cannot
+    # open/close positions yet): 0 % opening, funding 0.03 %/4 h of the
+    # borrowed amount (tier 1), closing 0.3 % of position value, forced
+    # liquidation under ~110 % margin level.
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             margin_lev=2.0))
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             margin_lev=3.0))
+    # sensitivity: the marketing page rounds the financing to "0.3 %"
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
+                             margin_lev=2.0, margin_funding_4h=0.00075))
     # Intraday sleeve on the same window: same-day round trips on the tokens,
     # flat before UTC midnight (no financing fee), capped 50 EUR/day.
     intraday = [simulate_intraday(h1, cfg, mode=m) for m in INTRADAY_MODES]

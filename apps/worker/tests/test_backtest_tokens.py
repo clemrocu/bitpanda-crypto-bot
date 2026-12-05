@@ -19,6 +19,10 @@ hand-checks the token NAV model on fully controlled synthetic scenarios:
      with the 50 EUR/day cap.
   9. Intraday ORB: breakout entry + eod exit, and a stop case; trend modes
      stay flat without 210 closed H4 bars.
+ 10. Margin 2x time exit: funding per 4 h bar + 0.3 % closing fee.
+ 11. Margin liquidation: -46 % bar -> collateral fully lost (reason "liq").
+ 12. Margin gap stop: stop + 1 funding unit + closing fee.
+ 13. Intraday marg2x: funding prorated per held hour + closing fee.
 Exit 0 + "N/N PASS" when every check holds.
 """
 
@@ -351,6 +355,78 @@ def check_intraday_trend_gating():
     return "intraday trend gating: regime needs 210 H4 bars, baseline trades"
 
 
+# ------------------------------------------------------------------
+# Bitpanda Margin Trading (real leveraged spot, LONG only)
+# ------------------------------------------------------------------
+def check_margin_2x_time_exit():
+    _e = _signal_scenario()[1]
+    bars, entry, _pdc = _signal_scenario(final_close=_e * 1.02)
+    res = backtest.simulate(bars, config, fee_side=0.01, tp_r=3.0,
+                            margin_lev=2.0)
+    t = res["trade_log"][0]
+    assert t["reason"] == "time", t
+    assert t["bars_held"] == 127, t
+    # per unit of collateral: 2x(1+u) - 1 (borrowed) - funding (0.03 % of
+    # the borrowed part per H4 bar held, 127 bars) - 0.3 % closing fee on
+    # the position value, with u = +2 % on the final day.
+    funding = 0.0003 * 127
+    expected = (2 * 1.02 - 1 - funding - 0.003 * 2 * 1.02 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    return "margin 2x multi-day time exit: funding + closing fee hand-checked"
+
+
+def check_margin_liquidation():
+    bars, entry, _pdc = _signal_scenario()
+    # next bar collapses -46 %: margin level = 2*0.54 / (1 + fees) < 1.10
+    e = entry
+    b = bars[230]
+    b["open"] = b["high"] = b["low"] = b["close"] = 0.54 * e
+    res = backtest.simulate(bars[:231], config, fee_side=0.01, tp_r=3.0,
+                            margin_lev=2.0)
+    t = res["trade_log"][0]
+    assert t["reason"] == "liq", t
+    assert res["exits"]["liq"] == 1, res["exits"]
+    assert t["pnl_eur"] == -config.max_notional_eur and t["pct"] == -100.0, t
+    return "margin liquidation: collateral fully lost below ~110 % level"
+
+
+def check_margin_gap_stop():
+    bars, entry, _pdc = _signal_scenario()
+    e = entry
+    b = bars[230]
+    # -5 %: below the structural stop (-4.44 % on this fixture)
+    b["open"] = b["high"] = b["low"] = b["close"] = 0.95 * e
+    res = backtest.simulate(bars[:231], config, fee_side=0.01, tp_r=3.0,
+                            margin_lev=2.0)
+    t = res["trade_log"][0]
+    assert t["reason"] == "stop", t
+    # one 4 h funding unit + 0.3 % closing fee on 2x position value
+    expected = (2 * 0.95 - 1 - 0.0003 - 0.003 * 2 * 0.95 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    return "margin gap stop: 2x stop + 1 funding unit + closing fee"
+
+
+def check_intraday_marg2x():
+    day1 = _day_h1(0, [100.0] * 24)
+    closes2 = [101.0] + [101.0 + 4.0 * h / 22 for h in range(1, 23)]
+    closes2.append(105.5)
+    closes2[22] = 105.0
+    day2 = _day_h1(DAY, closes2)
+    h1 = day1 + day2
+    res = backtest.simulate_intraday(h1, config, mode="marg2x")
+    assert res["trades"] == 2, res
+    # day 1: flat, u = 0 -> r = 2 - 1 - funding(5.5 units) - 0.003*2 - 1
+    r1 = 2 * 1.0 - 1 - 0.0003 * 5.5 - 0.003 * 2.0 - 1
+    # day 2: u = 105/101 - 1
+    u = 105.0 / 101.0 - 1.0
+    v = 2 * (1 + u)
+    r2 = v - 1 - 0.0003 * 5.5 - 0.003 * v - 1
+    pnl = 50 * r1 + 50 * r2
+    assert abs(res["total_pnl_eur"] - pnl) < 0.02, (res["total_pnl_eur"], pnl)
+    assert res["win_rate"] == 50.0, res
+    return "intraday marg2x: funding prorated per hour + closing fee"
+
+
 def main() -> int:
     checks = [
         check_nav_helpers,
@@ -364,6 +440,10 @@ def main() -> int:
         check_intraday_orb,
         check_intraday_orb_stop,
         check_intraday_trend_gating,
+        check_margin_2x_time_exit,
+        check_margin_liquidation,
+        check_margin_gap_stop,
+        check_intraday_marg2x,
     ]
     names = []
     for fn in checks:

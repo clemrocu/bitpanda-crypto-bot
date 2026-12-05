@@ -4,9 +4,12 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "structlog>=25.5.0",
-    "opentelemetry-api>=1.45.1",
-    "opentelemetry-sdk>=1.45.1",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.1",
+    # Pinned to the proven set (etoro-agent-workflow lock): newer
+    # opentelemetry-sdk (>=1.46) drops LoggingHandler from sdk._logs, which
+    # mistralai-workflows imports at startup (crash, 2026-12-05).
+    "opentelemetry-api>=1.45.1,<1.46",
+    "opentelemetry-sdk>=1.45.1,<1.46",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.1,<1.46",
     "env",
     "mistralai>=2.9.4",
 ]

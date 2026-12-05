@@ -11,7 +11,15 @@ dependencies = [
 package = false
 # Dependency-confusion hardening (see cookbook scaffold: never unsafe-best-match).
 index-strategy = "first-index"
-override-dependencies = ["cryptography>=48.0.1", "griffe>=2"]
+override-dependencies = [
+    "cryptography>=48.0.1",
+    "griffe>=2",
+    # Proven set (etoro-agent-workflow lock): newer opentelemetry (>=1.46) drops
+    # LoggingHandler from sdk._logs, which mistralai-workflows imports at startup.
+    "opentelemetry-api<1.46",
+    "opentelemetry-sdk<1.46",
+    "opentelemetry-exporter-otlp-proto-http<1.46",
+]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'linux' and platform_machine == 'aarch64'",

@@ -5,8 +5,8 @@ requires-python = ">=3.12,<3.15"
 dependencies = [
     "utils",
     "env",
-    "mistralai>=2.9.4",
-    "mistralai-workflows[mistralai]>=3.16.0",
+    "mistralai>=2.9.4,<3.9.0",
+    "mistralai-workflows[mistralai]>=3.16.0,<3.21.0",
     "httpx>=0.28.1",
     "pydantic>=2.14.1",
     "structlog>=25.5.0",

@@ -54,6 +54,18 @@ REBOUND_MARGIN_10Y = 87
 # trades, 3 winners (the two 2018 cascades), avg hold 2 days: the state
 # ends exactly at the V-bounce, so the short exits at the worst moment.
 CRASH_ONGOING_10Y = -64
+# Anticipatory crash entry (revision 176963f, pre-registered round
+# thresholds): same state machine as crash_ongoing but triggered
+# EARLIER, at -15 % (crash_anticip_15_1s) and -20 % (crash_anticip_20_1s)
+# on the 7-day return, to answer "the bot should anticipate crashes".
+# 10 years: -83.0 % / 40 trades / 25 % win and -81.5 % / 27 trades /
+# 11 % win; 2017 alone -52 % (the V-bounces of the bull years destroy
+# the premature short). Anticipation is refuted: the earlier the
+# trigger, the worse the loss (-92.6 % always short > -83 % / -81.5 %
+# anticipatory > -64.2 % after -25 %).
+ANTICIP_TRIGGER_7D_PCT = -15.0
+CRASH_ANTICIP_15_10Y = -83
+CRASH_ANTICIP_20_10Y = -81
 
 
 def _leveraged_advice(reg: dict) -> str:
@@ -72,7 +84,18 @@ def _leveraged_advice(reg: dict) -> str:
                 f"({CRASH_ONGOING_10Y} % sur 10 ans, "
                 f"14 trades dont 3 gagnants : l'etat s'arrete au rebond "
                 f"en V, mars 2020 -30 % ; tenue 30 j : "
-                f"{CRASH_SHORT_10Y} %). Bot reste long/cash spot.")
+                f"{CRASH_SHORT_10Y} % ; anticipation plus tot : "
+                f"{CRASH_ANTICIP_15_10Y} % a -15 % / "
+                f"{CRASH_ANTICIP_20_10Y} % a -20 %). "
+                f"Bot reste long/cash spot.")
+    if mom7 is not None and CRASH_TRIGGER_7D_PCT < mom7 <= ANTICIP_TRIGGER_7D_PCT:
+        return (f"CHUTE EN FORMATION (7j {mom7:+.1f} %) : anticiper "
+                f"l'achat BTC1S (short BTC) NON (teste sur 10 ans : "
+                f"{CRASH_ANTICIP_15_10Y} % en entrant des -15 %, "
+                f"{CRASH_ANTICIP_20_10Y} % des -20 %, 2017 -52 % : les "
+                f"rebonds en V frappent le short premature ; meme "
+                f"attendre -25 % : {CRASH_ONGOING_10Y} %). "
+                f"Bot reste long/cash spot.")
     if mom7 is not None and mom7 >= REBOUND_TRIGGER_7D_PCT:
         return (f"REBOND PUISSANT (7j {mom7:+.0f} %) : marge 2x NON "
                 f"(+{REBOUND_MARGIN_10Y} % sur 10 ans mais DD 99,5 %, "

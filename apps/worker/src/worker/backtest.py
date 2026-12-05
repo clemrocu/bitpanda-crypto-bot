@@ -38,9 +38,17 @@ class Indicators:
     def __init__(self, period: int = 14) -> None:
         self.k = {p: 2.0 / (p + 1) for p in (20, 50, 200)}
         self.e = {20: None, 50: None, 200: None}
+        self.e200_hist: list[float] = []
         self.atr_period = period
         self.trs: list[float] = []
         self._atr: float | None = None
+
+    def macro_up(self, lag: int = 30) -> bool:
+        """The H4 EMA200 (~33 days) is rising over the last ``lag`` bars:
+        a cheap structural regime filter against bear-market rallies."""
+        if len(self.e200_hist) <= lag:
+            return False
+        return self.e200_hist[-1] > self.e200_hist[-1 - lag]
 
     def update(self, bar: dict, prev_close: float | None) -> None:
         c = bar["close"]
@@ -48,6 +56,7 @@ class Indicators:
             prev = self.e[p]
             self.e[p] = float(c) if prev is None else \
                 c * self.k[p] + prev * (1 - self.k[p])
+        self.e200_hist.append(self.e[200])
         if prev_close is not None:
             tr = max(bar["high"] - bar["low"], abs(bar["high"] - prev_close),
                      abs(bar["low"] - prev_close))
@@ -101,7 +110,7 @@ def _signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
 # simulation
 # ------------------------------------------------------------------
 def simulate(bars: list[dict], cfg, *, fee_side: float,
-             tp_r: float, trail: bool = False) -> dict[str, Any]:
+             tp_r: float, trail: bool = False, macro: bool = False) -> dict[str, Any]:
     """One pass of the strategy over closed H4 bars, oldest first.
 
     Fills: stop/TP are checked against each bar's OHLC (gap opens respected,
@@ -169,6 +178,8 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 max_dd = max(max_dd, (peak - mtm) / peak)
         else:
             sig = _signal_at(bars, i, ind, cfg)
+            if macro and not ind.macro_up():
+                sig = None
             can = (sig is not None and b["ts"] > paused_until
                    and b["ts"] - last_sell_ts >= cfg.cooldown_after_sell_hours * 3600)
             day = datetime.fromtimestamp(b["ts"], timezone.utc).date().isoformat()
@@ -189,7 +200,8 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
         bh = (bars[-1]["close"] / bars[max(start_i, 210)]["close"] - 1) * 100
     wins = [t for t in trades if t["pnl_eur"] > 0]
     return {
-        "tp_r": tp_r, "trail": trail, "fee_side_pct": round(fee_side * 100, 2),
+        "tp_r": tp_r, "trail": trail, "macro": macro,
+        "fee_side_pct": round(fee_side * 100, 2),
         "trades": len(trades), "wins": len(wins),
         "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
         "avg_r": round(statistics.fmean([t["r"] for t in trades]), 3) if trades else None,
@@ -277,7 +289,9 @@ async def run_backtest(config: SessionConfig | None = None,
     eligible = max(1, len(h4) - 210)
     variants = [simulate(h4, cfg, fee_side=fee_side, tp_r=r) for r in (2.0, 3.0, 4.0)]
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0, trail=True))
+    variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0, macro=True))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0))
+    variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0, macro=True))
     return {
         "bars": len(h4),
         "window_utc": [

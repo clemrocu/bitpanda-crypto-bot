@@ -137,6 +137,34 @@ def check_in_cooldown_boundary():
     return "cooldown boundary"
 
 
+def check_daily_decision():
+    reg_long = {"want_long": True, "close": 110.0, "ema200": 100.0}
+    reg_cash = {"want_long": False, "close": 90.0, "ema200": 100.0}
+    a, r = rules.daily_decision({}, reg_long, config)
+    assert a == "BUY" and "above" in r, (a, r)
+    a, _ = rules.daily_decision({"position": {"qty": 0.001}}, reg_long, config)
+    assert a == "HOLD", "long + held -> hold"
+    a, _ = rules.daily_decision({"position": {"qty": 0.001}}, reg_cash, config)
+    assert a == "SELL", "cash + held -> sell"
+    a, _ = rules.daily_decision({}, reg_cash, config)
+    assert a == "HOLD", "cash + flat -> hold"
+    a, r = rules.daily_decision({}, None, config)
+    assert a == "SKIP" and "unreadable" in r, (a, r)
+    a, r = rules.daily_decision({"buys_today": 1}, reg_long, config)
+    assert a == "SKIP" and "buys/day" in r, (a, r)
+    a, r = rules.daily_decision({"read_error": "x"}, reg_long, config)
+    assert a == "SKIP" and "unreadable" in r, (a, r)
+    a, r = rules.daily_decision({"today_realized_pnl": -3.0}, reg_long, config)
+    assert a == "SKIP" and "daily stop" in r, (a, r)
+    # swing-specific pauses must NOT apply to the daily strategy (faithful
+    # to the validated backtest: no loss-pause, no post-sell cooldown)
+    state = {"consec_losses": 2, "last_close": NOW,
+             "last_sell": "2026-12-05T06:00:00+01:00"}
+    a, _ = rules.daily_decision(state, reg_long, config)
+    assert a == "BUY", "swing pauses do not block the daily regime entry"
+    return "daily_decision (EMA200 regime actions)"
+
+
 def main() -> int:
     checks = [
         check_day_stop,
@@ -149,6 +177,7 @@ def main() -> int:
         check_quote_cost_ok,
         check_trade_budget,
         check_in_cooldown_boundary,
+        check_daily_decision,
     ]
     names = []
     for fn in checks:

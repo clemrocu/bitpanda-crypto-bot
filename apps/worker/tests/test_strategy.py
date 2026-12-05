@@ -169,6 +169,34 @@ def check_reconstruct_exit():
     return "reconstruct_exit deterministic"
 
 
+def check_daily_regime():
+    # rising series: close above the (lagging) EMA200 -> regime long
+    reg = strategy.daily_regime(h4_bars(300, growth=0.01))
+    assert reg is not None and reg["want_long"], "steady rise -> long"
+    assert reg["close"] > reg["ema200"] and reg["distance_pct"] > 0
+    # falling series: EMA200 above price -> cash
+    reg = strategy.daily_regime(h4_bars(300, growth=-0.01))
+    assert reg is not None and not reg["want_long"], "steady fall -> cash"
+    # insufficient history -> None (no live signal below the warm-up floor)
+    assert strategy.daily_regime(h4_bars(150)) is None, "too few bars"
+    assert strategy.daily_regime([]) is None, "no bars"
+    # EMA parity with the backtest's incremental ema200_filter seeding:
+    # simulate_daily seeds EMA200 with the FIRST close, k = 2/(200+1)
+    bars = h4_bars(300, growth=0.005)
+    closes = [b["close"] for b in bars]
+    prev = None
+    for c in closes:
+        prev = c if prev is None else c * (2.0 / 201) + prev * (1 - 2.0 / 201)
+    assert abs(prev - strategy.ema(closes, 200)[-1]) < 1e-9, "EMA seeding parity"
+    reg = strategy.daily_regime(bars)
+    assert reg["want_long"] == (closes[-1] > prev), "want_long = close > EMA200"
+    # the regime reports the last CLOSED day
+    from datetime import datetime, timezone
+    assert reg["last_day"] == datetime.fromtimestamp(
+        bars[-1]["ts"], tz=timezone.utc).date().isoformat()
+    return "daily_regime (EMA200 filter, backtest parity)"
+
+
 def main() -> int:
     checks = [
         check_ema,
@@ -178,6 +206,7 @@ def main() -> int:
         check_analyze_signal,
         check_analyze_counterexamples,
         check_reconstruct_exit,
+        check_daily_regime,
     ]
     names = []
     for fn in checks:

@@ -244,6 +244,88 @@ async def read_market(config: SessionConfig) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------
+# daily regime market (EMA200 filter, the 10y-validated strategy)
+# ------------------------------------------------------------------
+@workflows.activity(start_to_close_timeout=TIMEOUT)
+async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
+    """Closed UTC daily bars + the EMA200 regime computed on them. The 10y
+    range matches the validated backtest window exactly (same EMA200 seeding
+    -> same signal); the current partial day is dropped: decisions happen on
+    closed days only."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{config.yahoo_symbol}"
+    params = {"interval": "1d", "range": config.yahoo_daily_range}
+    async with httpx.AsyncClient(timeout=30) as http:
+        try:
+            res = await http.get(url, params=params,
+                                 headers={"User-Agent": YAHOO_UA})
+        except httpx.HTTPError:
+            return {"daily_bars": 0, "regime": None,
+                    "read_error": "yahoo network"}
+    if res.status_code != 200:
+        return {"daily_bars": 0, "regime": None,
+                "read_error": f"yahoo HTTP {res.status_code}"}
+    try:
+        result = res.json()["chart"]["result"][0]
+        ts = result["timestamp"]
+        q = result["indicators"]["quote"][0]
+        now_epoch = datetime.now(timezone.utc).timestamp()
+        bars = [
+            {"ts": t, "open": float(o), "high": float(h),
+             "low": float(l), "close": float(c)}
+            for t, o, h, l, c in zip(ts, q["open"], q["high"], q["low"],
+                                     q["close"])
+            if None not in (o, h, l, c) and t + 86400 <= now_epoch
+        ]
+        bars.sort(key=lambda b: b["ts"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return {"daily_bars": 0, "regime": None, "read_error": "yahoo parse"}
+    regime = strategy.daily_regime(bars, min_bars=config.daily_bars_min)
+    return {"daily_bars": len(bars), "regime": regime,
+            "read_error": None if regime else "insufficient daily history"}
+
+
+@workflows.activity(start_to_close_timeout=TIMEOUT)
+async def evaluate_daily(config: SessionConfig, state: dict[str, Any],
+                         market: dict[str, Any],
+                         daily: dict[str, Any]) -> dict[str, Any]:
+    """Decision of the EMA200 daily regime strategy (rules.daily_decision is
+    the single source of truth, shared with the daily-regime notifier), plus
+    the basis guardrail on a BUY. The swing H4 signal is computed for the
+    LOG only (secondary): daily mode never acts on it."""
+    regime = daily.get("regime")
+    sig = None
+    if not daily.get("read_error"):
+        sig = strategy.analyze(market.get("h4") or [], config)
+    action, reason = rules.daily_decision(state, regime, config)
+    out = {
+        "action": action,
+        "reason": reason,
+        "regime": regime,
+        "daily_error": daily.get("read_error"),
+        "ticker": market.get("ticker"),
+        "ref": market.get("ref"),
+        "score": sig["score"] if sig else None,
+        "swing_signal": bool(sig),
+    }
+    if action != "BUY":
+        return out
+    ref, ticker = market.get("ref"), market.get("ticker")
+    if not ref or not ticker:
+        return {**out, "action": "SKIP",
+                "reason": "guardrail: price reference unreadable"}
+    if abs(ticker - ref) / ref > config.max_cost_frac:
+        return {**out, "action": "SKIP",
+                "reason": (f"guardrail: basis {abs(ticker - ref) / ref:.2%} "
+                           f"Bitpanda vs Yahoo above "
+                           f"{config.max_cost_frac:.1%}")}
+    return {**out,
+            "notional": round(min(state.get("eur_balance") or 0.0,
+                                  config.max_notional_eur), 2),
+            "ref_price": ref,
+            "limits": state.get("limits")}
+
+
+# ------------------------------------------------------------------
 # exits (stop / tp / time), rebuilt levels, no persisted state
 # ------------------------------------------------------------------
 class OrderResult(BaseModel):
@@ -428,8 +510,11 @@ async def execute_entry(config: SessionConfig, decision: dict[str, Any]) -> Orde
     await _notify_http(
         title="Bitpanda bot: position opened",
         message=(f"BUY {qty:.8f} BTC for {notional:.2f} EUR @ {pwf:.2f} EUR "
-                 f"(fee {fee:.2f} EUR). Stop {decision['stop']:.0f}, "
-                 f"TP {decision['tp']:.0f}, time exit {config.max_holding_days} d."),
+                 f"(fee {fee:.2f} EUR). "
+                 + (f"Stop {decision['stop']:.0f}, TP {decision['tp']:.0f}, "
+                    f"time exit {config.max_holding_days} d."
+                    if decision.get("stop") is not None else
+                    "Exit: daily close below EMA200.")),
         priority="default", tags="chart_with_upwards_trend")
     return OrderResult(ok=True, detail=f"bought {qty:.8f} BTC")
 

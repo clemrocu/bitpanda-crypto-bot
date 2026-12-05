@@ -61,6 +61,46 @@ def entry_blocked_reason(state: dict, now_ctx: dict, config) -> str | None:
     return None
 
 
+def entry_blocked_reason_daily(state: dict, config) -> str | None:
+    """Why the daily regime strategy may not enter now, or None. Kept
+    faithful to the validated 10y backtest: the swing-specific loss-pause
+    and post-sell cooldown are NOT applied (they would change the strategy);
+    only the caps the simulation kept: 1 position, 1 buy/day, daily stop."""
+    if state.get("read_error"):
+        return "account state unreadable"
+    if state.get("position"):
+        return "position already held (max 1)"
+    if state.get("buys_today", 0) >= config.max_buys_per_day:
+        return f"max {config.max_buys_per_day} buys/day reached"
+    if day_stop_hit(state, config):
+        return "daily stop reached"
+    return None
+
+
+def daily_decision(state: dict, regime: dict | None, config) -> tuple[str, str]:
+    """(action, reason) of the EMA200 daily regime strategy, pure and
+    stateless: BUY (regime long, flat, guardrails clear), SELL (regime cash,
+    position held), HOLD (already aligned) or SKIP (blocked/unreadable).
+    The basis/quote cost guardrails run later, on the live quote."""
+    if regime is None:
+        return "SKIP", "daily regime unreadable"
+    close, e200 = regime["close"], regime["ema200"]
+    if not regime["want_long"]:
+        if state.get("position"):
+            return "SELL", (f"regime cash: daily close {close:.0f} "
+                            f"below EMA200 {e200:.0f}")
+        return "HOLD", (f"regime cash: close {close:.0f} below "
+                        f"EMA200 {e200:.0f}, flat")
+    if state.get("position"):
+        return "HOLD", (f"regime long: close {close:.0f} above "
+                        f"EMA200 {e200:.0f}, position held")
+    blocked = entry_blocked_reason_daily(state, config)
+    if blocked:
+        return "SKIP", f"guardrail: {blocked}"
+    return "BUY", (f"regime long: daily close {close:.0f} above "
+                   f"EMA200 {e200:.0f}")
+
+
 def exit_reason(state: dict, levels: dict | None, now_ctx: dict, config) -> str | None:
     """Why the held position must be sold now (stop / tp / time), or None."""
     pos = state.get("position")

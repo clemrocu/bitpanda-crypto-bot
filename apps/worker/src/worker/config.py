@@ -31,6 +31,16 @@ class SessionConfig(BaseModel):
     h4_bars_min: int = 210          # EMA200 needs 200 closed H4 bars + margin
     atr_period: int = 14
 
+    # strategy selection: "daily" = EMA200 daily regime (validated on 10 y of
+    # BTC-EUR: +6 772 % net, ~4.5 trades/year), "swing" = the H4 pullback
+    # strategy (legacy dry-run, kept runnable for comparison)
+    strategy_mode: str = "daily"
+    # daily regime data: the 10y range matches the validated backtest window
+    # exactly (same EMA200 seeding -> same signal); the partial current day
+    # is dropped, decisions happen on CLOSED UTC days
+    yahoo_daily_range: str = "10y"
+    daily_bars_min: int = 200       # EMA200 warm-up floor for a live signal
+
     # signal (H4 trend + pullback, LONG only)
     zone_atr: float = 1.5           # pullback zone depth below EMA20 (far edge)
     touch_atr: float = 0.4          # wick touch edge above EMA20 (near edge)

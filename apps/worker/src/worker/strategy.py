@@ -12,6 +12,7 @@ Signal contract (returned dict):
 """
 
 import statistics
+from datetime import datetime, timezone
 
 H4_SECONDS = 4 * 3600
 
@@ -145,6 +146,29 @@ def _signal_on(bars: list[dict], atr_period: int, zone_atr: float, touch_atr: fl
         "tp": tp,
         "score": score,
         "reason": "BTC pullback up-trend resumption candle (H4)",
+    }
+
+
+def daily_regime(bars_1d: list[dict], min_bars: int = 200) -> dict | None:
+    """EMA200 daily regime = the 10y-validated ``ema200_filter``: long while
+    the last CLOSED UTC daily close is above the EMA200, cash otherwise.
+
+    Same EMA seeding as the backtest (first close of the fetched window),
+    so the live signal on the same bars equals the simulated one. None when
+    the daily history is insufficient."""
+    if len(bars_1d) < max(min_bars, 2):
+        return None
+    closes = [b["close"] for b in bars_1d]
+    e200 = ema(closes, 200)[-1]
+    close = closes[-1]
+    return {
+        "want_long": close > e200,
+        "close": close,
+        "ema200": e200,
+        "distance_pct": round((close - e200) / e200 * 100.0, 2),
+        "last_day": datetime.fromtimestamp(
+            bars_1d[-1]["ts"], tz=timezone.utc).date().isoformat(),
+        "bars": len(bars_1d),
     }
 
 

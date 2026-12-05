@@ -18,10 +18,13 @@ from pydantic import BaseModel
 with workflow.unsafe.imports_passed_through():
     from worker.activities import (
         evaluate,
+        evaluate_daily,
         execute_entry,
+        execute_exit,
         manage_exit,
         now_context,
         read_account_state,
+        read_daily_market,
         read_market,
     )
     from worker.config import SessionConfig
@@ -40,16 +43,27 @@ class PollResult(BaseModel):
     ticker: float | None = None
     h4_bars: int | None = None
     h4_ok: bool | None = None
+    # Daily regime mode (strategy_mode="daily", the 10y-validated strategy):
+    # the EMA200 daily regime drives the orders, the swing H4 signal above is
+    # logged as secondary context only.
+    strategy_mode: str = "swing"
+    regime_long: bool | None = None
+    ema200_daily: float | None = None
+    daily_close: float | None = None
+    daily_distance_pct: float | None = None
+    swing_signal: bool | None = None
 
 
 @workflows.workflow.define(
     name="btc-poll",
     workflow_display_name="Bitpanda bot: BTC poll",
     workflow_description=(
-        "One polling step of the BTC swing strategy on Bitpanda: manage the "
-        "exit of the held position (stop / tp / time exit), then evaluate at "
-        "most one H4 pullback entry under the project guardrails. Stateless "
-        "by design."
+        "One polling step of the BTC bot on Bitpanda. Daily mode (default): "
+        "the EMA200 daily regime drives BUY/SELL (validated on 10 y), the "
+        "swing H4 signal is logged as secondary. Swing mode: manage the exit "
+        "of the held position (stop / tp / time exit), then evaluate at most "
+        "one H4 pullback entry under the project guardrails. Stateless by "
+        "design."
     ),
 )
 class BtcPoll:
@@ -60,6 +74,69 @@ class BtcPoll:
         state = await read_account_state(config)
         market = await read_market(config)
 
+        # Daily regime mode: the EMA200 daily filter is the primary strategy
+        # (validated on 10 y, net +6 772 %). The signal flips at most once
+        # per UTC day (closed days only), so the first poll after 00:00 UTC
+        # picks it up. No H4 stop/tp/time exits here: the validated strategy
+        # exits purely on the regime. The swing H4 signal stays logged.
+        if config.strategy_mode == "daily":
+            daily = await read_daily_market(config)
+            decision = await evaluate_daily(config, state, market, daily)
+            reg = decision.get("regime") or {}
+            events: list[str] = []
+            status = "ok"
+            action = decision["action"]
+            if action == "SELL":
+                if config.dry_run:
+                    events.append(
+                        f"dry-run regime exit skipped: {config.symbol} SELL "
+                        f"({decision['reason']})"
+                    )
+                    status = "dry-run"
+                else:
+                    order = await execute_exit(config, state, market, "regime")
+                    events.append(
+                        f"regime sell: {'ok - ' + order.detail if order.ok else order.detail}"
+                    )
+                    status = "ok" if order.ok else "halted"
+            elif action == "BUY":
+                if config.dry_run:
+                    events.append(
+                        f"dry-run entry skipped: {config.symbol} BUY "
+                        f"{decision['notional']:.2f} EUR @ ref "
+                        f"{decision['ref_price']:.0f} "
+                        f"(exit: daily close below EMA200)"
+                    )
+                    status = "dry-run"
+                else:
+                    order = await execute_entry(config, decision)
+                    events.append(
+                        f"entry: {'ok - ' + order.detail if order.ok else order.detail}"
+                    )
+                    status = "entered" if order.ok else "halted"
+            else:
+                events.append(decision["reason"])
+            return PollResult(
+                status=status,
+                minute_of_day=now["minute_of_day"],
+                decision=(f"{config.symbol} {action}"
+                           if action in ("BUY", "SELL")
+                           else decision["reason"]),
+                events=events,
+                score=decision.get("score"),
+                ref_price=decision.get("ref"),
+                ticker=decision.get("ticker"),
+                h4_bars=len(market.get("h4") or []),
+                h4_ok=len(market.get("h4") or []) >= config.h4_bars_min,
+                strategy_mode="daily",
+                regime_long=reg.get("want_long"),
+                ema200_daily=reg.get("ema200"),
+                daily_close=reg.get("close"),
+                daily_distance_pct=reg.get("distance_pct"),
+                swing_signal=decision.get("swing_signal"),
+            )
+
+        # Swing mode (legacy dry-run strategy), unchanged.
         managed = await manage_exit(config, state, market, now)
         events = list(managed["events"])
 

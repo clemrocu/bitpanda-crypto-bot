@@ -533,10 +533,17 @@ class ShortH4:
     def __init__(self) -> None:
         self.k20 = 2.0 / 21.0
         self.k50 = 2.0 / 51.0
+        self.k12 = 2.0 / 13.0
+        self.k26 = 2.0 / 27.0
+        self.ksig = 2.0 / 10.0
         self.e20: float | None = None
         self.e50: float | None = None
+        self.e12: float | None = None
+        self.e26: float | None = None
         self.e20_hist: list[float] = []
         self.e50_hist: list[float] = []
+        self.macd_hist: list[float] = []
+        self.sig_hist: list[float] = []
         self.rsi_hist: list[float | None] = []
         self._prev_close: float | None = None
         self._g: float | None = None
@@ -552,6 +559,15 @@ class ShortH4:
         self.e50 = c if self.e50 is None else c * self.k50 + self.e50 * (1 - self.k50)
         self.e20_hist.append(self.e20)
         self.e50_hist.append(self.e50)
+        self.e12 = c if self.e12 is None else c * self.k12 + self.e12 * (1 - self.k12)
+        self.e26 = c if self.e26 is None else c * self.k26 + self.e26 * (1 - self.k26)
+        macd = self.e12 - self.e26
+        self.macd_hist.append(macd)
+        if self.sig_hist:
+            prev = self.sig_hist[-1]
+            self.sig_hist.append(macd * self.ksig + prev * (1 - self.ksig))
+        else:
+            self.sig_hist.append(macd)
         if self._prev_close is None:
             self.rsi_hist.append(None)
         else:
@@ -1976,6 +1992,291 @@ def simulate_flush_long(h4: list[dict], d1: list[dict], cfg,
     }
 
 
+# ---------------------------------------------------------------------------
+# Pre-registered v4 study (2026-12-05): "BTC1S only when the macro trend
+# turns down, with strict volatility-decay management" - Clement's third
+# proposed spec, translated mechanically. Its core (short BTC1S gated by
+# a daily 200-period moving average) is what v1/v2/v3-S already tested;
+# the genuinely new, testable deltas are the MACD trigger, the RSI>70
+# branch and the EMA20 trend-inversion cut. Three pre-registered entry
+# modes cover the three readings of the text:
+#   trend:      close 1D < SMA200(1D) + bearish MACD(4H, 12/26/9) cross;
+#   confluence: trend + RSI14(4H) > 70 turning down at the same bar;
+#   overbought: RSI14(4H) > 70 turning down, no regime gate.
+# Documented conventions where the text is ambiguous (nothing may be
+# tuned after the results are read): SMA (not EMA) 200 on DAILY closes
+# for the gate (an H4 200-MA gate was already refuted as non-macro in
+# the 2y study); MACD 12/26/9 EMAs seeded at the first close, signal =
+# EMA9 of the MACD line; staggered TP levels use the project's
+# pre-registered scale (-5 % half, -9 %) because the text gives none;
+# the hard stop sits just above the "last resistance" = highest high
+# of the 18 H4 bars before entry +0.5 %, clamped to the pre-registered
+# [3.5 %; 4 %] adverse floor/cap; the "back above VWAP or EMA20" cut is
+# EMA20(4H) on close (VWAP is undefined for 24/7 crypto without a
+# session anchor); time stop 8 nights (text: "a few days to a few
+# weeks", claimed avg 4.5 days); sizing = v1's formula (max loss
+# 1-2 % of capital per the text). Costs stay the audited real ones:
+# 0 % entry, 1 % per exit leg, 0.10 %/night, -1x daily-replication NAV.
+# ---------------------------------------------------------------------------
+
+SHORT_V4_WARMUP = 60          # H4 bars: MACD 26+9 + RSI 14 convergence
+
+
+def _daily_sma200(d1: list[dict]) -> list[float | None]:
+    """Simple 200-day moving average of the daily closes, oldest first."""
+    out: list[float | None] = []
+    closes = [b["close"] for b in d1]
+    for i in range(len(d1)):
+        out.append(sum(closes[i - 199: i + 1]) / 200.0
+                   if i >= 199 else None)
+    return out
+
+
+@dataclass(frozen=True)
+class ShortSpecV4:
+    sma_days: int = 200
+    rsi_ob: float = 70.0
+    tp1_frac: float = 0.05
+    tp2_frac: float = 0.09
+    res_lookback: int = 18
+    res_prem: float = 0.005
+    stop_floor: float = 0.035
+    stop_cap: float = 0.04
+    max_nights: int = 8
+    risk_frac: float = 0.02
+    worst_loss_frac: float = 0.053
+    notional_cap: float = 50.0
+    fee_out: float = 0.01
+    fee_night: float = 0.001
+
+
+SHORT_V4_MODES = ("trend", "confluence", "overbought")
+
+
+def _v4_finalize(trades: list, pos: dict, b: dict, i: int) -> None:
+    """Record the completed v4 trade once all legs are closed."""
+    pnl = pos["cash_after"] - pos["cash_before"]
+    trades.append({
+        "entry_ts": pos["entry_ts"], "exit_ts": b["ts"],
+        "entry": round(pos["E"], 2), "mode": pos["mode"],
+        "regime": pos["regime"],
+        "macd": round(pos["macd"], 3),
+        "macd_sig": round(pos["macd_sig"], 3),
+        "rsi_entry": round(pos["rsi_entry"], 1)
+        if pos["rsi_entry"] is not None else None,
+        "stop": round(pos["stop"], 2),
+        "tp1": round(pos["tp1"], 2), "tp2": round(pos["tp2"], 2),
+        "nights": pos["nights"], "bars_held": i - pos["entry_i"],
+        "notional_eur": round(pos["notional"], 2),
+        "legs": {"leg1": pos["leg1"], "leg2": pos["leg2"]},
+        "pnl_eur": round(pnl, 2),
+        "pct_on_notional": round(pnl / pos["notional"] * 100, 3),
+    })
+
+
+def simulate_short_v4(h4: list[dict], d1: list[dict], cfg,
+                      mode: str = "trend",
+                      spec: ShortSpecV4 | None = None) -> dict[str, Any]:
+    """One pass of the pre-registered v4 study (BTC1S), one entry mode."""
+    sp = spec or ShortSpecV4()
+    sma200 = _daily_sma200(d1)
+    ind = ShortH4()
+    cash = cfg.max_notional_eur
+    peak = cash
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    d_ptr = -1
+    diag = {"macd_crosses": 0, "rsi_turns": 0, "entries": 0,
+            "regime_rejects": 0, "rsi_rejects": 0}
+    eq_points: list[tuple[int, float]] = []
+    first_trade_i: int | None = None
+
+    def macd_cross(i: int) -> bool:
+        return (i >= 1
+                and ind.sig_hist[i - 1] is not None
+                and ind.macd_hist[i - 1] >= ind.sig_hist[i - 1]
+                and ind.macd_hist[i] < ind.sig_hist[i])
+
+    def rsi_turn(i: int) -> bool:
+        return (i >= 1 and ind.rsi_hist[i - 1] is not None
+                and ind.rsi_hist[i] is not None
+                and ind.rsi_hist[i - 1] > sp.rsi_ob
+                and ind.rsi_hist[i] < ind.rsi_hist[i - 1])
+
+    def open_share(p: dict) -> float:
+        return sum(p["leg_share"][leg] for leg in ("leg1", "leg2")
+                   if p[f"{leg}_open"])
+
+    for i, b in enumerate(h4):
+        if i and h4[i - 1]["ts"] % SHORT_DAY == 72000:
+            prev = h4[i - 1]
+            eqv = cash
+            if pos is not None:
+                eqv = pos["cash_after"] + pos["notional"] * open_share(pos) \
+                    * _nav_factor(pos, prev["close"])
+            peak = max(peak, eqv)
+            max_dd = max(max_dd, (peak - eqv) / peak if peak else 0.0)
+            eq_points.append((prev["ts"], eqv))
+
+        tc = b["ts"] + SHORT_H4
+        ind.update(b)
+        while d_ptr + 1 < len(d1) and d1[d_ptr + 1]["ts"] + SHORT_DAY <= tc:
+            d_ptr += 1
+
+        if pos is not None:
+            # 1. hard stop wick just above the last resistance
+            if b["high"] >= pos["stop"] and open_share(pos) > 0:
+                _v2_exit(pos, b, pos["stop"], "stop", sp,
+                         tuple(l for l in ("leg1", "leg2")
+                               if pos[f"{l}_open"]))
+            else:
+                # 2. staggered TP: -5 % sells half, -9 % the rest
+                if pos["leg1_open"] and b["low"] <= pos["tp1"]:
+                    _v2_exit(pos, b, pos["tp1"], "tp1", sp, ("leg1",))
+                if pos["leg2_open"] and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg2",))
+                if pos["leg1_open"] and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg1",))
+            # 3. night accrual at the 00:00 UTC reset + time stop
+            if open_share(pos) > 0 and b["ts"] % SHORT_DAY == 72000:
+                pos["F"] *= (2.0 - b["close"] / pos["p_ds"])
+                pos["F"] *= (1 - sp.fee_night)
+                pos["nights"] += 1
+                pos["p_ds"] = b["close"]
+                if pos["nights"] >= sp.max_nights:
+                    _v2_exit(pos, b, b["close"], "time", sp,
+                             tuple(l for l in ("leg1", "leg2")
+                                   if pos[f"{l}_open"]))
+            # 4. trend-inversion cut: close back above EMA20(4H)
+            if open_share(pos) > 0 and b["close"] > ind.e20:
+                _v2_exit(pos, b, b["close"], "trend_inversion", sp,
+                         tuple(l for l in ("leg1", "leg2")
+                               if pos[f"{l}_open"]))
+            if open_share(pos) <= 0:
+                cash = pos["cash_after"]
+                _v4_finalize(trades, pos, b, i)
+                pos = None
+            continue
+
+        # ---- idle: the mode's trigger ------------------------------------
+        if i < SHORT_V4_WARMUP:
+            continue
+        mx = macd_cross(i)
+        rt = rsi_turn(i)
+        if mx:
+            diag["macd_crosses"] += 1
+        if rt:
+            diag["rsi_turns"] += 1
+        gate = (d_ptr + 1 >= sp.sma_days and sma200[d_ptr] is not None)
+        in_regime = (gate and d1[d_ptr]["close"] < sma200[d_ptr])
+        trigger = False
+        if mode == "trend":
+            if mx and gate:
+                if in_regime:
+                    trigger = True
+                else:
+                    diag["regime_rejects"] += 1
+        elif mode == "confluence":
+            if mx and gate and rt:
+                if in_regime:
+                    trigger = True
+                else:
+                    diag["regime_rejects"] += 1
+            elif mx and gate and in_regime and not rt:
+                diag["rsi_rejects"] += 1
+        elif mode == "overbought":
+            trigger = rt
+        if not trigger:
+            continue
+        e = float(b["close"])
+        res_high = max(x["high"] for x in h4[i - sp.res_lookback: i])
+        stop = max(e * (1 + sp.stop_floor),
+                   min(res_high * (1 + sp.res_prem),
+                       e * (1 + sp.stop_cap)))
+        notional = min(sp.risk_frac * cash / sp.worst_loss_frac,
+                       sp.notional_cap, cash)
+        regime = (None if not gate else
+                  ("bull" if d1[d_ptr]["close"] >= sma200[d_ptr]
+                   else "bear"))
+        pos = {
+            "mode": mode, "E": e, "entry_ts": b["ts"], "entry_i": i,
+            "regime": regime,
+            "macd": ind.macd_hist[i], "macd_sig": ind.sig_hist[i],
+            "rsi_entry": ind.rsi_hist[i],
+            "notional": notional, "cash_before": cash,
+            "cash_after": cash - notional,
+            "stop": stop,
+            "tp1": e * (1 - sp.tp1_frac),
+            "tp2": e * (1 - sp.tp2_frac),
+            "leg_share": {"leg1": 0.5, "leg2": 0.5},
+            "leg1_open": True, "leg2_open": True,
+            "leg1": None, "leg2": None,
+            "nights": 0,
+            "p_ds": _day_start_price(h4, i),
+            "F": 1.0,
+        }
+        pos["F"] = (1.0 / (2.0 - e / pos["p_ds"])
+                    if pos["p_ds"] else 1.0)
+        diag["entries"] += 1
+        if first_trade_i is None:
+            first_trade_i = i
+
+    if pos is not None and open_share(pos) > 0:
+        legs = tuple(l for l in ("leg1", "leg2") if pos[f"{l}_open"])
+        _v2_exit(pos, h4[-1], h4[-1]["close"], "end_of_data", sp, legs)
+        cash = pos["cash_after"]
+        _v4_finalize(trades, pos, h4[-1], len(h4) - 1)
+        pos = None
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    yearly: dict[str, list[float]] = {}
+    for ts, v in eq_points:
+        yr = str(datetime.fromtimestamp(ts, timezone.utc).year)
+        if yr not in yearly:
+            yearly[yr] = [v, v]
+        yearly[yr][1] = v
+    exits: dict[str, int] = {}
+    for t in trades:
+        for leg in (t["legs"]["leg1"], t["legs"]["leg2"]):
+            if leg:
+                exits[leg["reason"]] = exits.get(leg["reason"], 0) + 1
+    by_regime: dict[str, dict[str, Any]] = {}
+    for rg in ("bull", "bear"):
+        ts = [t for t in trades if t["regime"] == rg]
+        by_regime[rg] = {
+            "trades": len(ts),
+            "wins": len([t for t in ts if t["pnl_eur"] > 0]),
+            "pnl_eur": round(sum(t["pnl_eur"] for t in ts), 2),
+        }
+    return {
+        "mode": mode, "budget_eur": cfg.max_notional_eur,
+        "sizing": "risk_2pct_capped_50",
+        "h4_bars": len(h4), "daily_bars": len(d1),
+        "trading_start_utc": (
+            datetime.fromtimestamp(
+                h4[first_trade_i]["ts"], timezone.utc).isoformat()
+            if first_trade_i is not None else None),
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "total_pnl_eur": round(cash - cfg.max_notional_eur, 2),
+        "return_pct": round((cash / cfg.max_notional_eur - 1) * 100, 2),
+        "max_dd_pct": round(max_dd * 100, 2),
+        "avg_nights": round(statistics.fmean(
+            [t["nights"] for t in trades]), 1) if trades else None,
+        "avg_pnl_eur": round(statistics.fmean(
+            [t["pnl_eur"] for t in trades]), 2) if trades else None,
+        "avg_pct_on_notional": round(statistics.fmean(
+            [t["pct_on_notional"] for t in trades]), 3) if trades else None,
+        "exits": exits, "by_regime": by_regime,
+        "yearly_mtm_pct": {k: round((v[1] / v[0] - 1) * 100, 1)
+                           for k, v in sorted(yearly.items())},
+        "diagnostics": diag,
+        "split_period": _v3_split_stats(trades),
+        "trade_log": trades,
+    }
+
+
 async def fetch_h4_ohlcv_deep(cfg) -> tuple[list[dict], str]:
     """Deep H4 history for the v3 studies: the venue's full candle history
     (~4 years; the Fusion daily series starts 2022-12-27). No Yahoo
@@ -2185,6 +2486,8 @@ async def run_backtest(config: SessionConfig | None = None,
                 "flush_long": [simulate_flush_long(h4v3, d1v3, cfg, m,
                                                    fee_side=fee_side)
                                for m in FLUSH_LONG_MODES],
+                "short_v4": [simulate_short_v4(h4v3, d1v3, cfg, m)
+                             for m in SHORT_V4_MODES],
             }
         else:
             v3 = {"error": f"insufficient history: h4={len(h4v3)} "

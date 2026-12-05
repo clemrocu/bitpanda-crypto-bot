@@ -13,6 +13,7 @@ no state survives a restart. The realized-P/L ledger is rebuilt from
 /v1/operations (EUR MAIN wallet deltas, fees included by construction).
 """
 
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -46,6 +47,30 @@ async def now_context() -> dict[str, Any]:
         "weekday": now.weekday(),
         "date": now.date().isoformat(),
         "utc_iso": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@workflows.activity(start_to_close_timeout=TIMEOUT)
+async def smoke_diagnostics() -> dict[str, Any]:
+    """Deployment health diagnostics for the smoke workflow: booleans and
+    environment variable NAMES only, never any value. Makes the silent
+    failure mode visible: a workspace secret bound under a name that does not
+    resolve injects nothing, and the bot falls back to its "account state
+    unreadable" guardrail with no other trace."""
+    def nonblank(name: str) -> bool:
+        return bool(os.environ.get(name, "").strip())
+
+    return {
+        "env_api_key": nonblank("BITPANDA_API_KEY"),
+        "settings_api_key": bitpanda_env.has_auth(),
+        "env_ntfy_topic": nonblank("NTFY_TOPIC"),
+        "settings_ntfy_topic": bool(bitpanda_env.ntfy_topic),
+        "secrets_enabled":
+            os.environ.get("MISTRAL_SECRETS_ENABLED", "").strip() or None,
+        "bound_var_names": sorted(
+            name for name in os.environ
+            if name.startswith(("BITPANDA", "NTFY"))
+        ),
     }
 
 

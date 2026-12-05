@@ -23,6 +23,11 @@ hand-checks the token NAV model on fully controlled synthetic scenarios:
  11. Margin liquidation: -46 % bar -> collateral fully lost (reason "liq").
  12. Margin gap stop: stop + 1 funding unit + closing fee.
  13. Intraday marg2x: funding prorated per held hour + closing fee.
+ 14. Daily lev momo: EMA50 confirmation entries/exits hand-checked.
+ 15. Daily lev events: crash/rebound triggers + time exit + wipeout.
+ 16. crash_ongoing state machine: entry/exit/re-entry.
+ 17. crash_anticip_15/20_1s: the EARLIER triggers see smaller falls the
+     -25 % states stay silent on.
 Exit 0 + "N/N PASS" when every check holds.
 """
 
@@ -655,6 +660,44 @@ def check_crash_ongoing():
     return "crash_ongoing_short_1s: state machine entry/exit + re-entry"
 
 
+def check_crash_anticip():
+    # ANTICIPATORY crash state: a -16 % week fires the -15 % trigger while
+    # the -20 % and -25 % states stay silent -> the earlier trigger SEES
+    # the fall the late ones miss; exit the day the 7-day return recovers
+    bars = _day_bars(300, 100.0)
+    bars.append(_day(300, 84.0))   # 7d -16 % <= -15 % -> anticip fires
+    bars.append(_day(301, 84.0))   # 7d still -16 % -> state holds
+    bars.append(_day(302, 90.0))   # 7d -10 % -> state over -> exit at 90
+    res = backtest.simulate_daily_lev(bars, config, mode="crash_anticip_15_1s")
+    assert res["trades"] == 1 and res["liquidations"] == 0, res
+    t = res["trade_log"][0]
+    assert t["side"] == "short" and t["days"] == 2, t
+    expected = ((2 - 90.0 / 84.0) * (0.999 ** 2) * 0.99 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    # the SAME -16 % week is invisible to the later triggers
+    res_late = backtest.simulate_daily_lev(bars, config,
+                                           mode="crash_ongoing_short_1s")
+    assert res_late["trades"] == 0, res_late
+    res_20 = backtest.simulate_daily_lev(bars, config,
+                                        mode="crash_anticip_20_1s")
+    assert res_20["trades"] == 0, res_20
+    # -21 % week: the -20 % variant fires too and holds while r7 stays
+    # clearly <= -20 % (79 -> 78 = -22 %), then exits on recovery
+    bars2 = _day_bars(300, 100.0)
+    bars2.append(_day(300, 79.0))   # 7d -21 % <= -20 % -> fires
+    bars2.append(_day(301, 78.0))   # 7d -22 % -> holds
+    bars2.append(_day(302, 90.0))   # 7d -10 % -> state over -> exit
+    res2 = backtest.simulate_daily_lev(bars2, config,
+                                       mode="crash_anticip_20_1s")
+    assert res2["trades"] == 1 and res2["liquidations"] == 0, res2
+    t2 = res2["trade_log"][0]
+    assert t2["days"] == 2 and t2["entry"] == 79.0, t2
+    expected2 = ((2 - 78.0 / 79.0) * (2 - 90.0 / 78.0)
+                 * (0.999 ** 2) * 0.99 - 1) * 100
+    assert abs(t2["pct"] - expected2) < 0.01, (t2["pct"], expected2)
+    return "crash_anticip_15/20_1s: earlier triggers see smaller falls"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -732,6 +775,7 @@ def main() -> int:
         check_daily_lev_momo,
         check_daily_lev_events,
         check_crash_ongoing,
+        check_crash_anticip,
         check_fusion_parse,
         check_daily_parity,
     ]

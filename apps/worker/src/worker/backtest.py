@@ -705,7 +705,8 @@ DAILY_RANGE = "10y"
 DAILY_LEV_MODES = ("ema200_short_1s", "ema200_margin_2x",
                    "ema200_margin_2x_hi", "ema200_short_1s_momo",
                    "ema200_margin_2x_momo", "crash_short_1s",
-                   "rebound_margin_2x", "crash_ongoing_short_1s")
+                   "rebound_margin_2x", "crash_ongoing_short_1s",
+                   "crash_anticip_15_1s", "crash_anticip_20_1s")
 DAILY_LEV_SPEC = {
     "ema200_short_1s": {"side": "short", "night_fee": 0.001,
                         "exit_fee": 0.01},
@@ -741,6 +742,19 @@ DAILY_LEV_SPEC = {
     "crash_ongoing_short_1s": {"side": "short", "night_fee": 0.001,
                                "exit_fee": 0.01, "event_7d": -0.25,
                                "exit_7d": -0.25},
+    # ANTICIPATORY crash state (Clément's ask: the push should orient him
+    # toward BTC1S BEFORE the fall is complete, not after the -25 %
+    # "brutal crash" state becomes observable). Same state machine as
+    # crash_ongoing with the trigger moved EARLIER on the pre-registered
+    # round thresholds -15 % and -20 % 7-day return: enter while the
+    # 7-day return <= threshold, exit the day it recovers above. Fixed
+    # a priori, no tuning, reported whatever the outcome.
+    "crash_anticip_15_1s": {"side": "short", "night_fee": 0.001,
+                            "exit_fee": 0.01, "event_7d": -0.15,
+                            "exit_7d": -0.15},
+    "crash_anticip_20_1s": {"side": "short", "night_fee": 0.001,
+                            "exit_fee": 0.01, "event_7d": -0.20,
+                            "exit_7d": -0.20},
 }
 
 
@@ -760,9 +774,11 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
     2x long) are pure event triggers with a fixed 30-day time exit, and
     "crash_ongoing_short_1s" holds the short ONLY while the crash
     state persists (7-day return <= -25 %), exiting the day it ends.
-    Evidence for the push advisory only: the API cannot trade margin
-    and L-Tokens need manual terms acceptance, so the bot never
-    executes these.
+    The anticipatory twins "crash_anticip_15_1s" / "crash_anticip_20_1s"
+    are the same ongoing-state machine with the earlier round triggers
+    (-15 % / -20 % 7-day return). Evidence for the push advisory only:
+    the API cannot trade margin and L-Tokens need manual terms
+    acceptance, so the bot never executes these.
 
     Daily-granularity model: liquidation barriers are checked at each
     daily close, intraday paths are not simulated (a real forced close

@@ -186,20 +186,49 @@ def daily_regime(bars_1d: list[dict], min_bars: int = 200) -> dict | None:
     Live parity with the backtest: same EMA formula and seeding (first
     close); on a 2-year fetch the EMA200 warm-up residual vs the 10-year
     backtest window is < 0.07 % of the EMA value, negligible for the
-    close-vs-EMA200 comparison. None when the history is insufficient."""
+    close-vs-EMA200 comparison. None when the history is insufficient.
+
+    Also measures the regime's age (context for the daily push, never a
+    trading recommendation): days_in_regime counts the consecutive days
+    under the current flag, prev_regime_days the stretch before the last
+    flip, regime_since the date the current stretch started."""
     if len(bars_1d) < max(min_bars, 2):
         return None
     closes = [b["close"] for b in bars_1d]
-    e200 = ema(closes, 200)[-1]
+    emas = ema(closes, 200)
+    e200 = emas[-1]
     close = closes[-1]
+    flags = [c > e for c, e in zip(closes, emas)]
+    if len(flags) >= 2 and not flags[0] and closes[0] == emas[0]:
+        # seed bar: EMA200 == first close by construction, so its flag is
+        # always False and carries no signal -> inherit the first
+        # meaningful flag (a steady rise is ONE regime since bar 0,
+        # not a phantom 1-day cash stretch).
+        flags[0] = flags[1]
+    days_in_regime = 1
+    for i in range(len(flags) - 2, -1, -1):
+        if flags[i] == flags[-1]:
+            days_in_regime += 1
+        else:
+            break
+    prev_regime_days = 0
+    j = len(flags) - 1 - days_in_regime
+    while j >= 0 and flags[j] != flags[-1]:
+        prev_regime_days += 1
+        j -= 1
     return {
-        "want_long": close > e200,
+        "want_long": flags[-1],
         "close": close,
         "ema200": e200,
         "distance_pct": round((close - e200) / e200 * 100.0, 2),
         "last_day": datetime.fromtimestamp(
             bars_1d[-1]["ts"], tz=timezone.utc).date().isoformat(),
         "bars": len(bars_1d),
+        "days_in_regime": days_in_regime,
+        "prev_regime_days": prev_regime_days,
+        "regime_since": datetime.fromtimestamp(
+            bars_1d[-days_in_regime]["ts"], tz=timezone.utc
+        ).date().isoformat(),
     }
 
 

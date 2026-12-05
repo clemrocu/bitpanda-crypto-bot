@@ -194,7 +194,24 @@ def check_daily_regime():
     from datetime import datetime, timezone
     assert reg["last_day"] == datetime.fromtimestamp(
         bars[-1]["ts"], tz=timezone.utc).date().isoformat()
-    return "daily_regime (EMA200 filter, backtest parity)"
+    # steady rise: one single regime stretch since the first bar
+    assert reg["days_in_regime"] == len(bars), reg
+    assert reg["prev_regime_days"] == 0, reg
+    assert reg["regime_since"] == datetime.fromtimestamp(
+        bars[0]["ts"], tz=timezone.utc).date().isoformat()
+    # a fresh flip: age, previous stretch length and start date
+    flip = [{"ts": i * 86400, "open": 100.0, "high": 100.0, "low": 100.0,
+             "close": 100.0} for i in range(300)]
+    for k in range(5):
+        flip.append({"ts": (300 + k) * 86400, "open": 100.0, "high": 111.0,
+                     "low": 100.0, "close": 110.0})
+    reg2 = strategy.daily_regime(flip)
+    assert reg2 is not None and reg2["want_long"], "110 above the warming EMA"
+    assert reg2["days_in_regime"] == 5, reg2
+    assert reg2["prev_regime_days"] == 300, reg2
+    assert reg2["regime_since"] == datetime.fromtimestamp(
+        300 * 86400, tz=timezone.utc).date().isoformat(), reg2
+    return "daily_regime (EMA200 filter, backtest parity, regime age)"
 
 
 def check_to_d1():

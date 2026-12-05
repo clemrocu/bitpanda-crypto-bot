@@ -34,6 +34,11 @@ class DailyResult(BaseModel):
     daily_distance_pct: float | None = None
     last_day: str | None = None
     daily_bars: int | None = None
+    # Regime age: context for a possible MANUAL decision, info only, never
+    # a short/margin recommendation (the bot itself stays long/cash spot).
+    days_in_regime: int | None = None
+    prev_regime_days: int | None = None
+    regime_since: str | None = None
     daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
     position_qty: float | None = None
     swing_signal: bool | None = None   # secondary H4 candidate, log only
@@ -70,13 +75,15 @@ class DailyRegime:
             title = "Bitpanda daily: GO LONG"
             body = (f"BTC daily close {close:.0f} EUR > EMA200 {e200:.0f} "
                     f"({dist:+.1f} %). Flat -> BUY signal "
-                    f"(executor: btc-poll). {decision['reason']}.")
+                    f"(executor: btc-poll). {decision['reason']}. "
+                    f"Fin d'un régime cash de {reg.get('prev_regime_days')} jours.")
             priority, tags = "default", "chart_with_upwards_trend"
         elif action == "SELL":
             title = "Bitpanda daily: GO CASH"
             body = (f"BTC daily close {close:.0f} EUR < EMA200 {e200:.0f} "
                     f"({dist:+.1f} %). Position {qty:.8f} BTC -> SELL signal "
-                    f"(executor: btc-poll).")
+                    f"(executor: btc-poll). Fin d'un régime long de "
+                    f"{reg.get('prev_regime_days')} jours.")
             priority, tags = "high", "chart_with_downwards_trend"
         elif action == "SKIP":
             title = "Bitpanda daily: evaluation blocked"
@@ -86,7 +93,11 @@ class DailyRegime:
             title = "Bitpanda daily: no change"
             held = f"long {qty:.8f} BTC" if qty else "flat"
             body = (f"BTC daily close {close:.0f} EUR vs EMA200 {e200:.0f} "
-                    f"({dist:+.1f} %), {held}. {decision['reason']}.")
+                    f"({dist:+.1f} %), {held}. {decision['reason']}. "
+                    f"Régime {'long' if reg.get('want_long') else 'cash'} "
+                    f"depuis {reg.get('days_in_regime')} jours "
+                    f"(flip le {reg.get('regime_since')}). "
+                    f"Info contexte, pas de conseil short/marge.")
             priority, tags = "low", "white_check_mark"
 
         notified = await notify(title, body, priority, tags)
@@ -102,6 +113,9 @@ class DailyRegime:
             last_day=reg.get("last_day"),
             daily_bars=daily.get("daily_bars"),
             daily_source=daily.get("source"),
+            days_in_regime=reg.get("days_in_regime"),
+            prev_regime_days=reg.get("prev_regime_days"),
+            regime_since=reg.get("regime_since"),
             position_qty=qty or None,
             swing_signal=decision.get("swing_signal"),
             notified=delivered,

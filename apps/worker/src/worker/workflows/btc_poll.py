@@ -52,6 +52,8 @@ class PollResult(BaseModel):
     daily_close: float | None = None
     daily_distance_pct: float | None = None
     daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
+    days_in_regime: int | None = None
+    regime_since: str | None = None
     swing_signal: bool | None = None
 
 
@@ -135,6 +137,8 @@ class BtcPoll:
                 daily_close=reg.get("close"),
                 daily_distance_pct=reg.get("distance_pct"),
                 daily_source=daily.get("source"),
+                days_in_regime=reg.get("days_in_regime"),
+                regime_since=reg.get("regime_since"),
                 swing_signal=decision.get("swing_signal"),
             )
 

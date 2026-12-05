@@ -76,14 +76,16 @@ class DailyRegime:
             body = (f"BTC daily close {close:.0f} EUR > EMA200 {e200:.0f} "
                     f"({dist:+.1f} %). Flat -> BUY signal "
                     f"(executor: btc-poll). {decision['reason']}. "
-                    f"Fin d'un régime cash de {reg.get('prev_regime_days')} jours.")
+                    f"Fin d'un régime cash de {reg.get('prev_regime_days')} jours. "
+                    f"Info contexte, pas de conseil short/marge.")
             priority, tags = "default", "chart_with_upwards_trend"
         elif action == "SELL":
             title = "Bitpanda daily: GO CASH"
             body = (f"BTC daily close {close:.0f} EUR < EMA200 {e200:.0f} "
                     f"({dist:+.1f} %). Position {qty:.8f} BTC -> SELL signal "
                     f"(executor: btc-poll). Fin d'un régime long de "
-                    f"{reg.get('prev_regime_days')} jours.")
+                    f"{reg.get('prev_regime_days')} jours. "
+                    f"Info contexte, pas de conseil short/marge.")
             priority, tags = "high", "chart_with_downwards_trend"
         elif action == "SKIP":
             title = "Bitpanda daily: evaluation blocked"

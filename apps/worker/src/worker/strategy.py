@@ -188,15 +188,16 @@ def daily_regime(bars_1d: list[dict], min_bars: int = 200) -> dict | None:
     backtest window is < 0.07 % of the EMA value, negligible for the
     close-vs-EMA200 comparison. None when the history is insufficient.
 
-    Also measures the regime's age (context for the daily push, never a
-    trading recommendation): days_in_regime counts the consecutive days
-    under the current flag, prev_regime_days the stretch before the last
-    flip, regime_since the date the current stretch started."""
+    Also measures the regime's age (context for the daily push) and the
+    SHORT-TERM market state feeding the daily leveraged advice: the EMA50
+    of daily closes plus the 7-day and 30-day momentum, all from the same
+    closed-daily series (recent data, no other source)."""
     if len(bars_1d) < max(min_bars, 2):
         return None
     closes = [b["close"] for b in bars_1d]
     emas = ema(closes, 200)
     e200 = emas[-1]
+    e50 = ema(closes, 50)[-1]
     close = closes[-1]
     flags = [c > e for c, e in zip(closes, emas)]
     if len(flags) >= 2 and not flags[0] and closes[0] == emas[0]:
@@ -229,6 +230,13 @@ def daily_regime(bars_1d: list[dict], min_bars: int = 200) -> dict | None:
         "regime_since": datetime.fromtimestamp(
             bars_1d[-days_in_regime]["ts"], tz=timezone.utc
         ).date().isoformat(),
+        # short-term market state for the leveraged advice (same series)
+        "ema50": e50,
+        "above_ema50": close > e50,
+        "mom_7d_pct": round((close / closes[-8] - 1) * 100.0, 2)
+        if len(closes) >= 8 else None,
+        "mom_30d_pct": round((close / closes[-31] - 1) * 100.0, 2)
+        if len(closes) >= 31 else None,
     }
 
 

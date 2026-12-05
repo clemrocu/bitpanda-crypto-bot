@@ -199,6 +199,12 @@ def check_daily_regime():
     assert reg["prev_regime_days"] == 0, reg
     assert reg["regime_since"] == datetime.fromtimestamp(
         bars[0]["ts"], tz=timezone.utc).date().isoformat()
+    # short-term market state for the leveraged advice: EMA50 + momentum
+    assert reg["above_ema50"] is True, reg
+    assert abs(reg["mom_7d_pct"]
+               - (closes[-1] / closes[-8] - 1) * 100) < 0.01, reg
+    assert abs(reg["mom_30d_pct"]
+               - (closes[-1] / closes[-31] - 1) * 100) < 0.01, reg
     # a fresh flip: age, previous stretch length and start date
     flip = [{"ts": i * 86400, "open": 100.0, "high": 100.0, "low": 100.0,
              "close": 100.0} for i in range(300)]

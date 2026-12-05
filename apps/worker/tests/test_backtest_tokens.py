@@ -549,6 +549,44 @@ def check_daily_margin_2x():
     return "daily ema200_margin_2x: funding + close fee + liquidation"
 
 
+def check_daily_lev_momo():
+    # EMA50 confirmation, short side: exit rides the EMA50 cross BEFORE
+    # the regime line would exit (close back above EMA50 but still below
+    # the EMA200 -> momo exits, plain mirror stays short)
+    bars = _day_bars(200, 100.0)
+    bars.append(_day(200, 90.0))    # close < EMA200 and < EMA50 -> short
+    bars.append(_day(201, 95.0))   # still below both -> keep
+    bars.append(_day(202, 99.6))   # above EMA50 (~99.45), below EMA200 (~99.70)
+    res = backtest.simulate_daily_lev(bars, config, mode="ema200_short_1s_momo")
+    assert res["trades"] == 1 and res["liquidations"] == 0, res
+    t = res["trade_log"][0]
+    assert t["days"] == 2 and t["exit"] == 99.6, t
+    # hand-checked NAV: (17/18) day1, (2 - 99.6/95) day2, 0.999^2 nights,
+    # 1 % commission
+    expected = ((17.0 / 18.0) * (2 - 99.6 / 95.0) * (0.999 ** 2)
+                * 0.99 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    # the plain mirror does NOT exit on day 202 (close still < EMA200)
+    res_plain = backtest.simulate_daily_lev(bars, config,
+                                            mode="ema200_short_1s")
+    assert res_plain["trades"] == 0, res_plain
+    # EMA50 confirmation, long side: a close back BELOW the EMA50 while
+    # still ABOVE the EMA200 exits the momo margin early; the plain mode
+    # (regime-line exit only) stays in
+    bars2 = _day_bars(200, 100.0)
+    bars2.append(_day(200, 110.0))   # close > EMA200 and > EMA50 -> 2x long
+    bars2.append(_day(201, 102.0))   # above both -> keep
+    bars2.append(_day(202, 100.28))  # below EMA50 (~100.45), above EMA200 (~100.12)
+    res_m = backtest.simulate_daily_lev(bars2, config,
+                                       mode="ema200_margin_2x_momo")
+    assert res_m["trades"] == 1 and res_m["trade_log"][0]["days"] == 2, res_m
+    assert res_m["trade_log"][0]["exit"] == 100.28, res_m
+    res_p = backtest.simulate_daily_lev(bars2, config,
+                                        mode="ema200_margin_2x")
+    assert res_p["trades"] == 0, res_p  # regime line not breached -> stays in
+    return "daily lev momo: EMA50 confirmation entries/exits hand-checked"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -623,6 +661,7 @@ def main() -> int:
         check_daily_donchian,
         check_daily_short_1s,
         check_daily_margin_2x,
+        check_daily_lev_momo,
         check_fusion_parse,
         check_daily_parity,
     ]

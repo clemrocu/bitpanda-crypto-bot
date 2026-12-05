@@ -703,7 +703,8 @@ DAILY_RANGE = "10y"
 # below ~110 % margin level (equity <= 10 % of the borrowed amount),
 # 1 % liquidation fee, negative-balance protection.
 DAILY_LEV_MODES = ("ema200_short_1s", "ema200_margin_2x",
-                   "ema200_margin_2x_hi")
+                   "ema200_margin_2x_hi", "ema200_short_1s_momo",
+                   "ema200_margin_2x_momo")
 DAILY_LEV_SPEC = {
     "ema200_short_1s": {"side": "short", "night_fee": 0.001,
                         "exit_fee": 0.01},
@@ -711,6 +712,15 @@ DAILY_LEV_SPEC = {
                         "exit_fee": 0.003},
     "ema200_margin_2x_hi": {"side": "long", "lev": 2.0, "day_fee": 0.003,
                             "exit_fee": 0.003},
+    # Short-term trend confirmation (close vs the EMA50 of daily closes) on
+    # top of the regime: entries need BOTH the regime flag and the EMA50
+    # confirmation, exits ride the confirmation-line cross. Pre-registered
+    # once for each vehicle (rationale: fewer whipsaw entries, fewer
+    # funding days); NOT tuned, reported regardless of outcome.
+    "ema200_short_1s_momo": {"side": "short", "night_fee": 0.001,
+                             "exit_fee": 0.01, "confirm_ema50": True},
+    "ema200_margin_2x_momo": {"side": "long", "lev": 2.0, "day_fee": 0.0018,
+                              "exit_fee": 0.003, "confirm_ema50": True},
 }
 
 
@@ -723,7 +733,9 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
     its validated warm-up behavior), entries only start after the full
     200-bar EMA warm-up: the advisory must not trade seed noise. The
     short overlay is the exact mirror of the long one (short while
-    close < EMA200). Evidence for the push advisory only: the API cannot
+    close < EMA200). The "_momo" variants add the pre-registered EMA50
+    short-term confirmation: entries need both flags, exits ride the
+    EMA50 cross. Evidence for the push advisory only: the API cannot
     trade margin and L-Tokens need manual terms acceptance, so the bot
     never executes these.
 
@@ -738,6 +750,7 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
     short = spec["side"] == "short"
     closes: list[float] = []
     e200: float | None = None
+    e50: float | None = None
     equity = cfg.max_notional_eur
     peak = equity
     max_dd = 0.0
@@ -752,8 +765,18 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
         closes.append(c)
         e200 = c if e200 is None else (
             c * (2.0 / 201) + e200 * (1 - 2.0 / 201))
+        e50 = c if e50 is None else (
+            c * (2.0 / 51) + e50 * (1 - 2.0 / 51))
+        confirm = bool(spec.get("confirm_ema50"))
         want_long = e200 is not None and c > e200
         want_short = e200 is not None and c < e200
+        # momo modes: entries need the regime flag AND the EMA50
+        # confirmation; exits ride the EMA50 cross (short-term trend
+        # reversal), not the regime line
+        short_entry = want_short and (not confirm or c < e50)
+        short_exit = (c > e50) if confirm else want_long
+        long_entry = want_long and (not confirm or c > e50)
+        long_exit = (c < e50) if confirm else not want_long
         if pos is not None:
             if short:
                 r = c / pos["prev_close"] - 1.0
@@ -762,7 +785,7 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
                 if nav <= 0.0:  # negative-balance protection
                     nav = 0.0
                 forced = nav <= 0.5 * pos["eq0"]
-                if forced or want_long:
+                if forced or short_exit:
                     proceeds = nav * (1 - spec["exit_fee"])
                     _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
                     trades[-1]["side"] = "short"
@@ -779,7 +802,7 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
                 debt = pos["eq0"] * (1 + spec["day_fee"] * days_held)
                 eq = notional - debt
                 forced = eq <= 0.10 * pos["eq0"]
-                if forced or not want_long:
+                if forced or long_exit:
                     if forced:
                         eq = max(0.0, eq - 0.01 * notional)
                     proceeds = max(0.0, eq - spec["exit_fee"] * notional)
@@ -795,10 +818,10 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
         if pos is None:
             if i < 200:
                 pass  # full EMA200 warm-up: the advisory never trades seed noise
-            elif short and want_short:
+            elif short and short_entry:
                 pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,
                        "eq0": equity, "nav": equity, "prev_close": c}
-            elif not short and want_long:
+            elif not short and long_entry:
                 pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,
                        "eq0": equity, "prev_close": c}
         if pos is not None:

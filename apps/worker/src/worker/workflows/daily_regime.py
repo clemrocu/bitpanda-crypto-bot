@@ -38,10 +38,31 @@ LEVERAGED_SHORT_MOMO_10Y = -91
 LEVERAGED_MARGIN_10Y = 2603
 LEVERAGED_MARGIN_MOMO_10Y = 1111
 SPOT_10Y = 6772
+# Event-driven setups, tested over the same 10 years (revision 15ef5ca,
+# pre-registered round-number triggers, 30-day time exit, real fees):
+# BRUTAL CRASH = 7-day return <= -25 % -> short BTC1S: -84.7 %, 9
+# trades, 22 % win rate, 1 forced close (shorting the bottom, the V
+# bounces destroy it). POWERFUL REBOUND = 7-day return >= +20 % ->
+# margin 2x: +87 % total, 65.5 % win rate BUT max DD 99.55 % and 2018
+# at -97.7 % (January 2018 entry liquidated). Both events are refuted.
+CRASH_TRIGGER_7D_PCT = -25.0
+REBOUND_TRIGGER_7D_PCT = 20.0
+CRASH_SHORT_10Y = -85
+REBOUND_MARGIN_10Y = 87
 
 
 def _leveraged_advice(reg: dict) -> str:
     """Daily leveraged verdict, fed by the recent market data."""
+    mom7 = reg.get("mom_7d_pct")
+    if mom7 is not None and mom7 <= CRASH_TRIGGER_7D_PCT:
+        return (f"CHUTE BRUTALE (7j {mom7:+.0f} %) : short BTC1S NON "
+                f"({CRASH_SHORT_10Y} % sur 10 ans, 9 trades dont 1 "
+                f"liquidation : shorter le fond perd). Bot reste "
+                f"long/cash spot.")
+    if mom7 is not None and mom7 >= REBOUND_TRIGGER_7D_PCT:
+        return (f"REBOND PUISSANT (7j {mom7:+.0f} %) : marge 2x NON "
+                f"(+{REBOUND_MARGIN_10Y} % sur 10 ans mais DD 99,5 %, "
+                f"2018 -98 % : le spot régime reste le véhicule).")
     mom30 = reg.get("mom_30d_pct")
     above50 = reg.get("above_ema50")
     trend = ""

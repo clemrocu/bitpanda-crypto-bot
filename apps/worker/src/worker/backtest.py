@@ -2445,6 +2445,165 @@ def simulate_regime_mirror(d1: list[dict], cfg, *, vehicle: str = "btc1s",
     }
 
 
+# ------------------------------------------------------------------
+# v6 phase A: DESIGN diagnostic - what separated the regime mirror's
+# three big bear-market wins (2018, 2022, 2025-26, all >= 100 days)
+# from the whipsaw losses. Descriptive ONLY: this table is consulted
+# BEFORE the v6 gates are chosen and pre-registered in the Knowledge.
+# The v6 backtest then runs on those frozen rules. Standing
+# disclosure: these factors are derived on data the validation period
+# (< 2025-04-03) contains, so the validation split is weaker than an
+# untouched holdout - same disclosure as v5.
+# ------------------------------------------------------------------
+
+def v6_diagnostic(d1: list[dict], cfg, *, source: str = "yahoo_10y") -> dict[str, Any]:
+    """Per-episode entry features of the EMA200 mirror's bear episodes.
+
+    Features are computed at the episode's ENTRY day (first close under
+    EMA200) and are all usable as next-day gates; outcomes (days, BTC
+    move, hypothetical spot-short net return, ex-post path efficiency)
+    are reported alongside for the factor study. No thresholds are
+    applied here - every episode is reported.
+    """
+    f = REGIME_MIRROR_FEE_SIDE
+    n = len(d1)
+    closes = [float(b["close"]) for b in d1]
+    # Wilder ATR14 / RSI14 on the daily bars
+    trs: list[float] = []
+    prev_c: float | None = None
+    gains: list[float] = []
+    losses: list[float] = []
+    for b in d1:
+        hi, lo, c = float(b["high"]), float(b["low"]), float(b["close"])
+        trs.append(hi - lo if prev_c is None else max(
+            hi - lo, abs(hi - prev_c), abs(lo - prev_c)))
+        gains.append(max(0.0, c - prev_c) if prev_c is not None else 0.0)
+        losses.append(max(0.0, prev_c - c) if prev_c is not None else 0.0)
+        prev_c = c
+    atr14: list[float | None] = [None] * n
+    rsi14: list[float | None] = [None] * n
+    if n >= 15:
+        atr14[14] = statistics.fmean(trs[1:15])
+        ag, al = statistics.fmean(gains[1:15]), statistics.fmean(losses[1:15])
+        rsi14[14] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+        for i in range(15, n):
+            atr14[i] = (atr14[i - 1] * 13 + trs[i]) / 14
+            ag = (ag * 13 + gains[i]) / 14
+            al = (al * 13 + losses[i]) / 14
+            rsi14[i] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+    # EMA200 / running max close / efficiency arrays
+    ema200: list[float | None] = [None] * n
+    e: float | None = None
+    for i, c in enumerate(closes):
+        e = c if e is None else c * (2.0 / 201.0) + e * (1.0 - 2.0 / 201.0)
+        ema200[i] = e
+    run_max = closes[0]
+    run_max_i = 0
+    max_close: list[float] = [0.0] * n
+    max_close_i: list[int] = [0] * n
+    for i, c in enumerate(closes):
+        if c > run_max:
+            run_max, run_max_i = c, i
+        max_close[i] = run_max
+        max_close_i[i] = run_max_i
+
+    def eff(a: int, b: int) -> float | None:
+        """Path efficiency of closes over days (a, b]: |net move| /
+        sum of |daily moves| (1 = perfectly straight, 0 = pure churn)."""
+        denom = sum(abs(closes[j] / closes[j - 1] - 1)
+                    for j in range(a + 1, b + 1))
+        if denom <= 0:
+            return None
+        return abs(closes[b] / closes[a] - 1) / denom
+
+    eps: list[dict[str, Any]] = []
+    entry_i: int | None = None
+    for i in range(n):
+        want = closes[i] < ema200[i]   # ema200[0] == closes[0], never <
+        if entry_i is None and want:
+            entry_i = i
+        elif entry_i is not None and not want:
+            eps.append((entry_i, i))
+            entry_i = None
+    if entry_i is not None:
+        eps.append((entry_i, None))
+
+    episodes: list[dict[str, Any]] = []
+    for k, (a, xb) in enumerate(eps):
+        b = xb if xb is not None else n - 1
+        r = closes[b] / closes[a]
+        c = closes[a]
+        slope = (ema200[a] / ema200[a - 20] - 1) * 100 if a >= 20 else None
+        atrp = atr14[a] / c * 100 if atr14[a] else None
+        episodes.append({
+            "k": k,
+            "entry_ts": d1[a]["ts"], "exit_ts": d1[xb]["ts"] if xb else None,
+            "open": xb is None,
+            "entry_close": round(c, 2),
+            "dist_ema200_pct": round((c / ema200[a] - 1) * 100, 2),
+            "ema200_slope20_pct": round(slope, 2) if slope is not None else None,
+            "dd_high_pct": round((c / max_close[a] - 1) * 100, 2),
+            "days_since_high": a - max_close_i[a],
+            "atr14_pct": round(atrp, 2) if atrp is not None else None,
+            "rsi14_1d": round(rsi14[a], 1) if rsi14[a] is not None else None,
+            "eff20_entry": round(eff(max(0, a - 20), a), 3)
+            if a >= 20 else None,
+            "prior_eps_365": sum(
+                1 for (pa, _) in eps[:k]
+                if a - pa <= 365),
+            "days": b - a,
+            "btc_move_pct": round((r - 1) * 100, 2),
+            "spot_ret_pct": round(((2 - f - (1 + f) * r) - 1) * 100, 2),
+            "eff_episode": round(eff(a, b), 3),
+        })
+
+    def agg(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {"n": len(rows)}
+        for key in ("dist_ema200_pct", "ema200_slope20_pct", "dd_high_pct",
+                    "atr14_pct", "rsi14_1d", "eff20_entry", "days",
+                    "btc_move_pct", "spot_ret_pct", "eff_episode"):
+            vals = [row[key] for row in rows if row[key] is not None]
+            out[key] = round(statistics.fmean(vals), 2) if vals else None
+        return out
+
+    big = [ep for ep in episodes if ep["days"] >= 100]
+    rest = [ep for ep in episodes if ep["days"] < 100]
+
+    def sweep(key: str, thresholds: list[float], below: bool = True):
+        rows = []
+        for thr in thresholds:
+            rows_selected = [ep for ep in episodes
+                              if ep[key] is not None
+                              and ((ep[key] <= thr) if below
+                                   else (ep[key] >= thr))]
+            rows.append({
+                "thr": thr, "n": len(rows_selected),
+                "spot_sum_pct": round(sum(ep["spot_ret_pct"]
+                                          for ep in rows_selected), 1),
+                "big_pass": sum(1 for ep in big if ep in rows_selected),
+            })
+        return rows
+
+    summary = {
+        "source": source, "bars": n,
+        "n_episodes": len(episodes),
+        "big_bears_days_ge_100": agg(big),
+        "whipsaws_days_lt_100": agg(rest),
+        "sweeps": {
+            "dist_ema200_pct_le": sweep("dist_ema200_pct",
+                                       [-2, -4, -5, -6, -8, -10, -12]),
+            "dd_high_pct_le": sweep("dd_high_pct",
+                                    [-15, -20, -25, -30, -35, -40]),
+            "ema200_slope20_pct_le": sweep("ema200_slope20_pct",
+                                           [-0.5, -1, -2, -3]),
+            "eff20_entry_ge": sweep("eff20_entry", [0.3, 0.4, 0.5, 0.6],
+                                    below=False),
+        },
+        "episodes": episodes,
+    }
+    return summary
+
+
 async def fetch_h4_ohlcv_deep(cfg) -> tuple[list[dict], str]:
     """Deep H4 history for the v3 studies: the venue's full candle history
     (~4 years; the Fusion daily series starts 2022-12-27). No Yahoo
@@ -2669,6 +2828,15 @@ async def run_backtest(config: SessionConfig | None = None,
                         for v in REGIME_MIRROR_VEHICLES]
                        if d1v3 is not None else [])
                 ),
+                # v6 phase A: design diagnostic of the mirror's bear
+                # episodes (descriptive, consulted BEFORE the v6 gates
+                # are chosen and pre-registered).
+                "v6_diagnostic": {
+                    "yahoo_10y": v6_diagnostic(d1, cfg, source="yahoo_10y"),
+                    "fusion_daily": (v6_diagnostic(d1v3, cfg,
+                                                    source="fusion_daily")
+                                     if d1v3 is not None else None),
+                },
             }
         else:
             v3 = {"error": f"insufficient history: h4={len(h4v3)} "

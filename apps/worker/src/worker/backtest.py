@@ -247,8 +247,19 @@ async def run_backtest(config: SessionConfig | None = None,
                            len(h4) - 2, len(h4) - 1) if 215 <= i < len(h4)}
     run = Indicators(cfg.atr_period)
     faithful = True
+    up_bars = 0
+    raw_signals = 0
+    first_up = last_up = None
     for i, b in enumerate(h4):
         run.update(b, h4[i - 1]["close"] if i else None)
+        if i >= 210:
+            if run.e[20] > run.e[50] > run.e[200] and b["close"] > run.e[200]:
+                up_bars += 1
+                if first_up is None:
+                    first_up = b["ts"]
+                last_up = b["ts"]
+            if _signal_at(h4, i, run, cfg) is not None:
+                raw_signals += 1
         if i not in samples:
             continue
         prefix = h4[: i + 1]
@@ -266,6 +277,7 @@ async def run_backtest(config: SessionConfig | None = None,
         return {"error": "indicator fidelity check failed"}
     first = h4[0]["ts"]
     last = h4[-1]["ts"]
+    eligible = max(1, len(h4) - 210)
     variants = [simulate(h4, cfg, fee_side=fee_side, tp_r=r) for r in (2.0, 3.0, 4.0)]
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0, trail=True))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0))
@@ -275,6 +287,13 @@ async def run_backtest(config: SessionConfig | None = None,
             datetime.fromtimestamp(first, timezone.utc).isoformat(),
             datetime.fromtimestamp(last, timezone.utc).isoformat(),
         ],
+        "up_trend_bars": up_bars,
+        "up_trend_pct": round(up_bars / eligible * 100, 1),
+        "up_trend_window_utc": ([
+            datetime.fromtimestamp(first_up, timezone.utc).isoformat(),
+            datetime.fromtimestamp(last_up, timezone.utc).isoformat(),
+        ] if first_up is not None else None),
+        "raw_signals": raw_signals,
         "fee_side_base_pct": round(fee_side * 100, 2),
         "variants": variants,
     }

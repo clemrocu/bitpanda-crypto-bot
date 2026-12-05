@@ -21,6 +21,10 @@ class BacktestResult(BaseModel):
     status: str
     bars: int | None = None
     window_utc: list[str] | None = None
+    up_trend_bars: int | None = None
+    up_trend_pct: float | None = None
+    up_trend_window_utc: list[str] | None = None
+    raw_signals: int | None = None
     variants: list[dict[str, Any]] | None = None
     error: str | None = None
 
@@ -42,5 +46,7 @@ class Backtest:
             return BacktestResult(status="error", error=out["error"])
         return BacktestResult(
             status="ok", bars=out["bars"], window_utc=out["window_utc"],
-            variants=out["variants"],
+            up_trend_bars=out["up_trend_bars"], up_trend_pct=out["up_trend_pct"],
+            up_trend_window_utc=out["up_trend_window_utc"],
+            raw_signals=out["raw_signals"], variants=out["variants"],
         )

@@ -12,15 +12,19 @@ activity validates this against the real functions on sampled bars before
 trusting the simulation, and returns an error instead of results otherwise.
 
 Leveraged token model (Bitpanda Leverage, e.g. BTC2L / BTC1S): the tokens
-are CFDs with a DAILY re-leverage. Between two UTC midnights the token NAV
-moves k x the underlying move measured from the previous day close (k = +2
-for 2x Long, -1 for 1x Short); each midnight crossed charges a financing fee
-(day_fee, fraction of NAV: the helpdesk grid is 0.1 %/day of the leveraged
-notional, i.e. 0.2 %/day of NAV for 2L and 0.1 %/day for 1S); entry costs 0,
-exit costs 1 % (helpdesk grid; the token pages also display a "frais de
-nuit 10 %" reading, run as a benign sensitivity). The simulation keeps
-signal, stop, TP and time exits on the UNDERLYING (how the bot would drive
-the position) and only re-prices the P/L through the token NAV.
+are CFDs with a DAILY re-leverage at UTC midnight. The NAV at any instant of
+day D is NAV(midnight of D) * (1 + k * (P / DC - 1)) with DC = the underlying
+close of the previous UTC day and k = +2 (2x Long) or -1 (1x Short). A trade
+opened mid-day therefore earns (N_exit / N_entry) - 1, NOT k x the underlying
+move from its own entry. Each midnight crossed while holding charges the
+financing fee (day_fee, fraction of NAV: the helpdesk grid is 0.1 %/day of
+the leveraged notional, i.e. 0.2 %/day of NAV for 2L and 0.1 %/day for 1S);
+entry costs 0 %, exit costs 1 %. A same-day position crosses no midnight and
+pays no financing fee: that is the intraday case, simulated exactly by
+simulate_intraday on 1h bars. The token pages also display "frais de nuit
+10 %", run as a benign fee sensitivity. Signals, stops, TPs and time exits
+stay on the UNDERLYING (how the bot drives the position); only the P/L is
+re-priced through the token NAV.
 """
 
 import statistics
@@ -38,6 +42,7 @@ TIMEOUT = timedelta(seconds=120)
 logger = structlog.get_logger("bitpanda-bot")
 YAHOO_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
 H4_SECONDS = strategy.H4_SECONDS
+DAY_SECONDS = 86400
 
 
 # ------------------------------------------------------------------
@@ -85,6 +90,24 @@ class Indicators:
 
 def _day_id(ts: int) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+
+
+def _prev_day_closes(bars: list[dict]) -> list[float | None]:
+    """pdc[i] = close of the last bar of the UTC day BEFORE bars[i]'s day
+    (the daily re-leverage reference of the token), or None on the first
+    day seen."""
+    out: list[float | None] = [None] * len(bars)
+    day = None
+    last_close = None
+    for i, b in enumerate(bars):
+        d = _day_id(b["ts"])
+        if day is None:
+            day = d
+        elif d != day:
+            last_close = bars[i - 1]["close"]
+            day = d
+        out[i] = last_close
+    return out
 
 
 def _signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
@@ -160,7 +183,23 @@ def _short_signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | N
 
 
 # ------------------------------------------------------------------
-# simulation
+# leveraged token NAV helpers (daily re-leverage at UTC midnight)
+# ------------------------------------------------------------------
+def _token_open_nav(entry: float, dc: float | None, k: float) -> float:
+    """NAV level (in units of the NAV at the last re-leverage) when the
+    underlying sits at ``entry`` during a day whose re-leverage reference
+    (previous UTC day close) is ``dc``. ``dc`` None -> fresh reference."""
+    if dc is None or dc <= 0:
+        return 1.0
+    return 1.0 + k * (entry / dc - 1.0)
+
+
+def _token_level(price: float, dc: float, k: float) -> float:
+    return 1.0 + k * (price / dc - 1.0)
+
+
+# ------------------------------------------------------------------
+# simulation (multi-day holds on H4 bars)
 # ------------------------------------------------------------------
 def simulate(bars: list[dict], cfg, *, fee_side: float,
              tp_r: float, trail: bool = False, macro: bool = False,
@@ -172,14 +211,15 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
     stop assumed first inside a bar); entry at the signal bar close. Spot
     mode: entry and exit both pay ``fee_side`` friction (0.99 % fee class +
     basis margin). Token mode (``token`` "2L"/"1S", Bitpanda Leverage CFD):
-    0 % entry fee, ``exit_fee`` on close, ``day_fee`` of NAV per UTC midnight
-    crossed, daily re-leverage (NAV compounds k x the underlying day return).
+    exact daily-rebalance NAV (see module docstring), 0 % entry fee,
+    ``exit_fee`` on close, ``day_fee`` of NAV per UTC midnight crossed.
     Short mode (``short``) trades the bearish mirror signal on the 1S token.
     Guardrails: cooldown after each sell, 48 h pause after 2 consecutive
     losses, 1 buy per day. All-in, budget compounded.
     ``trail``: no fixed TP, exit when a bar closes back through the EMA20.
     """
     k = {"2L": 2.0, "1S": -1.0}.get(token) if token else None
+    pdc = _prev_day_closes(bars) if token else None
     ind = Indicators(cfg.atr_period)
     equity = cfg.max_notional_eur
     peak = equity
@@ -200,6 +240,10 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
             if token:
                 dj = _day_id(b["ts"])
                 if dj != pos["day"]:
+                    # close the finished day segment at the rebalance price,
+                    # charge the nightly financing fee, re-reference the NAV
+                    pos["nav"] *= _token_level(bars[i - 1]["close"],
+                                              pos["ref"], k)
                     pos["nav"] *= (1 - day_fee)
                     pos["ref"] = bars[i - 1]["close"]
                     pos["day"] = dj
@@ -230,8 +274,13 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 exit_price, reason = b["close"], "time"
             if exit_price is not None:
                 if token:
-                    nav_exit = pos["nav"] * (1 + k * (exit_price / pos["ref"] - 1))
-                    proceeds = pos["cost"] * nav_exit * (1 - exit_fee)
+                    # pos["nav"] tracks N_day_base / N_entry: the exit factor
+                    # IS the return since entry (no extra nav0 division, and
+                    # the entry->midnight segment must not be counted twice).
+                    nav_exit = pos["nav"] * _token_level(exit_price,
+                                                        pos["ref"], k)
+                    factor = max(nav_exit, 0.0) * (1 - exit_fee)
+                    proceeds = pos["cost"] * factor
                 else:
                     qty = pos["qty"]
                     proceeds = qty * exit_price * (1 - fee_side)
@@ -260,8 +309,9 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 pos = None
             else:
                 if token:
-                    nav_mtm = pos["nav"] * (1 + k * (b["close"] / pos["ref"] - 1))
-                    mtm = pos["cost"] * nav_mtm * (1 - exit_fee)
+                    nav_mtm = pos["nav"] * _token_level(b["close"],
+                                                        pos["ref"], k)
+                    mtm = pos["cost"] * max(nav_mtm, 0.0) * (1 - exit_fee)
                 else:
                     mtm = pos["qty"] * b["close"] * (1 - fee_side)
                 peak = max(peak, mtm)
@@ -277,8 +327,6 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
             if can and day == last_buy_date:
                 can = False
             if can:
-                if start_i == 0:
-                    start_i = i
                 cost = equity  # all-in
                 if short:
                     dist = sig["stop"] - sig["entry"]
@@ -286,16 +334,31 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 else:
                     dist = sig["entry"] - sig["stop"]
                     tp = None if trail else sig["entry"] + tp_r * dist
+                new_pos = None
                 if token:
-                    pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
-                           "stop": sig["stop"], "tp": tp, "cost": cost,
-                           "nav": 1.0, "ref": sig["entry"], "day": day}
+                    ref = pdc[i] if pdc[i] is not None else sig["entry"]
+                    nav0 = _token_open_nav(sig["entry"], pdc[i], k)
+                    # nav0 <= 0.5: the token would sit in margin-close
+                    # territory intraday (NAV halved vs the day base) and
+                    # is not tradeable -> skip the entry.
+                    if nav0 > 0.5:
+                        # nav = N_day_base / N_entry: 1.0 at the entry only
+                        # when entry == the day re-leverage reference.
+                        new_pos = {"bar": i, "ts": b["ts"],
+                                   "entry": sig["entry"], "stop": sig["stop"],
+                                   "tp": tp, "cost": cost, "nav0": nav0,
+                                   "nav": 1.0 / nav0, "ref": ref, "day": day}
                 else:
                     qty = cost / (sig["entry"] * (1 + fee_side))
-                    pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
-                           "stop": sig["stop"], "tp": tp, "qty": qty, "cost": cost}
-                last_buy_date = day
-                peak = max(peak, equity)
+                    new_pos = {"bar": i, "ts": b["ts"], "entry": sig["entry"],
+                               "stop": sig["stop"], "tp": tp, "qty": qty,
+                               "cost": cost}
+                if new_pos is not None:
+                    pos = new_pos
+                    if start_i == 0:
+                        start_i = i
+                    last_buy_date = day
+                    peak = max(peak, equity)
     bh = 0.0
     if bars:
         bh = (bars[-1]["close"] / bars[max(start_i, 210)]["close"] - 1) * 100
@@ -318,6 +381,225 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
         "buyhold_pct_gross": round(bh, 2),
         "first_signal_bar": start_i or None,
         "trade_log": trades,
+    }
+
+
+# ------------------------------------------------------------------
+# intraday simulation (same-day round trips on 1h bars, flat before UTC
+# midnight: no nightly financing fee, 0 % entry + 1 % exit friction)
+# ------------------------------------------------------------------
+INTRADAY_MODES = ("base2L", "base1S", "trend2L", "trend1S", "trendboth",
+                  "orb2L", "orb1S", "orbboth")
+
+
+def _h4_regime(h4: list[dict], ind: Indicators, p4: list, ts_day_start: int,
+               last4_close: list) -> tuple[bool, bool]:
+    """Advance the shared H4 indicator state to the last H4 bar closed
+    before ``ts_day_start`` and return (up, down) EMA regime. ``p4`` is a
+    one-element cursor, ``last4_close`` a one-element close cache."""
+    while p4[0] < len(h4) and h4[p4[0]]["ts"] + H4_SECONDS <= ts_day_start:
+        i = p4[0]
+        ind.update(h4[i], h4[i - 1]["close"] if i else None)
+        last4_close[0] = h4[i]["close"]
+        p4[0] += 1
+    if p4[0] < 210 or ind.e[200] is None:
+        return False, False
+    c = last4_close[0]
+    up = ind.e[20] > ind.e[50] > ind.e[200] and c > ind.e[200]
+    dn = ind.e[20] < ind.e[50] < ind.e[200] and c < ind.e[200]
+    return up, dn
+
+
+def simulate_intraday(h1: list[dict], cfg, *, mode: str,
+                      exit_fee: float = 0.01,
+                      day_cap: float = 50.0) -> dict[str, Any]:
+    """One intraday pass on 1h bars: at most ONE round trip per UTC day,
+    always flat before midnight (no financing fee), all-in capped at
+    ``day_cap`` (the 50 EUR/day trading limit of the bot key).
+
+    Modes:
+      base2L/base1S   hold the 2L/1S token from the first to the last hour
+                      of every day (pure 2x/-1x daily beta, cost baseline)
+      trend2L/trend1S same, but only on days whose H4 EMA regime (computed
+                      at midnight, >= 210 closed H4 bars) is up/down
+      trendboth      2L on up days, 1S on down days, cash otherwise
+      orb2L/orb1S    opening-range breakout: range = hours 0-3, enter on an
+                      hourly close beyond the range edge (hours 4..20),
+                      stop at the range midpoint, forced flat at hour 22
+      orbboth        first breakout direction of the day wins
+
+    Token P/L: exact daily-rebalance NAV relative to the previous day close
+    (see module docstring); exit pays ``exit_fee``; the 50 % margin close is
+    approximated as a forced exit when the token NAV halves from its entry.
+    """
+    k_mode = 2.0 if "2L" in mode else (-1.0 if "1S" in mode else None)
+    h4 = strategy.to_h4(h1)
+    ind = Indicators(cfg.atr_period)
+    p4 = [0]
+    last4_close = [None]
+    # group 1h bars by UTC day
+    days: list[tuple[int, list[dict]]] = []
+    cur_day, cur = None, []
+    for b in h1:
+        d0 = (b["ts"] // DAY_SECONDS) * DAY_SECONDS
+        if d0 != cur_day:
+            if cur:
+                days.append((cur_day, cur))
+            cur_day, cur = d0, []
+        cur.append(b)
+    if cur:
+        days.append((cur_day, cur))
+
+    equity = cfg.max_notional_eur
+    peak = equity
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    mco = 0
+    skipped_days = 0
+    dc_prev: float | None = None
+
+    for d0, day_bars in days:
+        up, dn = _h4_regime(h4, ind, p4, d0, last4_close)
+        hours = {int((b["ts"] - d0) // 3600): b for b in day_bars}
+        if len(hours) < 23 or 0 not in hours or 22 not in hours:
+            skipped_days += 1
+            dc_prev = day_bars[-1]["close"]
+            continue
+        dc = dc_prev
+        k_dir: float | None
+        if mode == "base2L":
+            k_dir = 2.0
+        elif mode == "base1S":
+            k_dir = -1.0
+        elif mode == "trend2L":
+            k_dir = 2.0 if up else None
+        elif mode == "trend1S":
+            k_dir = -1.0 if dn else None
+        elif mode == "trendboth":
+            k_dir = 2.0 if up else (-1.0 if dn else None)
+        else:  # opening-range breakout modes
+            k_dir = None
+        entry = exit_price = stop = None
+        entry_hour = exit_hour = None
+        reason = None
+        if k_dir is not None:
+            entry = hours[0]["close"]
+            entry_hour = 0
+            exit_price = hours[22]["close"]
+            exit_hour = 22
+            reason = "eod"
+            k_eff = k_dir
+        else:
+            range_bars = [hours[h] for h in (0, 1, 2, 3) if h in hours]
+            if len(range_bars) == 4:
+                rh = max(b["high"] for b in range_bars)
+                rl = min(b["low"] for b in range_bars)
+                mid = (rh + rl) / 2.0
+                allow_long = mode in ("orb2L", "orbboth")
+                allow_short = mode in ("orb1S", "orbboth")
+                k_eff = None
+                for h in sorted(hours):
+                    if h < 4 or h > 20:
+                        continue
+                    b = hours[h]
+                    if k_eff is None:
+                        if allow_long and b["close"] > rh:
+                            entry, entry_hour, stop = b["close"], h, mid
+                            k_eff = 2.0
+                        elif allow_short and b["close"] < rl:
+                            entry, entry_hour, stop = b["close"], h, mid
+                            k_eff = -1.0
+                        continue
+                    # manage the open ORB position on the underlying
+                    if k_eff > 0:
+                        if b["open"] <= stop:
+                            exit_price, exit_hour, reason = b["open"], h, "stop"
+                            break
+                        if b["low"] <= stop:
+                            exit_price, exit_hour, reason = stop, h, "stop"
+                            break
+                    else:
+                        if b["open"] >= stop:
+                            exit_price, exit_hour, reason = b["open"], h, "stop"
+                            break
+                        if b["high"] >= stop:
+                            exit_price, exit_hour, reason = stop, h, "stop"
+                            break
+                if k_eff is not None and exit_price is None:
+                    exit_price = hours[22]["close"]
+                    exit_hour = 22
+                    reason = "eod"
+                if k_eff is None:
+                    dc_prev = day_bars[-1]["close"]
+                    continue
+            else:
+                skipped_days += 1
+                dc_prev = day_bars[-1]["close"]
+                continue
+        if entry is None or exit_price is None:
+            dc_prev = day_bars[-1]["close"]
+            continue
+        n0 = _token_open_nav(entry, dc, k_eff)
+        # first day of the window: no re-leverage reference yet -> the
+        # token NAV is by convention flat (same None convention as n0).
+        nx = _token_level(exit_price, dc, k_eff) if dc is not None else 1.0
+        r = (nx / n0 - 1.0) if abs(n0) > 1e-9 else -1.0
+        if abs(n0) > 1e-9 and nx / n0 <= 0.5:
+            mco += 1  # token NAV halved from entry: margin-close territory
+        cost = min(equity, day_cap)
+        proceeds = cost * (1 + r) * (1 - exit_fee)
+        equity = equity - cost + proceeds
+        pnl = proceeds - cost
+        trades.append({
+            "day": _day_id(d0), "k": k_eff,
+            "entry_hour": entry_hour, "exit_hour": exit_hour,
+            "entry": round(entry, 2), "exit": round(exit_price, 2),
+            "under_pct": round((exit_price / entry - 1) * 100, 3),
+            "pct": round(pnl / cost * 100, 3),
+            "pnl_eur": round(pnl, 2), "reason": reason,
+            "hold_hours": (exit_hour or 0) - (entry_hour or 0),
+        })
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak)
+        dc_prev = day_bars[-1]["close"]
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    pcts = [t["pct"] for t in trades]
+    return {
+        "mode": mode,
+        "exit_fee_pct": round(exit_fee * 100, 2),
+        "day_cap_eur": day_cap,
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "avg_pct": round(statistics.fmean(pcts), 3) if trades else None,
+        "avg_under_pct": round(statistics.fmean([t["under_pct"] for t in trades]), 3)
+        if trades else None,
+        "total_pnl_eur": round(sum(t["pnl_eur"] for t in trades), 2),
+        "return_pct": round((equity / cfg.max_notional_eur - 1) * 100, 2),
+        "max_dd_pct": round(max_dd * 100, 2),
+        "avg_hold_hours": round(statistics.fmean([t["hold_hours"] for t in trades]), 1)
+        if trades else None,
+        "mco": mco, "skipped_days": skipped_days,
+        "exits": {r: sum(1 for t in trades if t["reason"] == r)
+                  for r in ("stop", "eod")},
+    }
+
+
+def daily_stats(h1: list[dict]) -> dict[str, Any]:
+    """Underlying daily move statistics over the fetched window."""
+    day_close: dict[int, float] = {}
+    for b in h1:
+        d0 = (b["ts"] // DAY_SECONDS) * DAY_SECONDS
+        day_close[d0] = b["close"]
+    keys = sorted(day_close)
+    moves = [(day_close[k] / day_close[keys[i - 1]] - 1) * 100
+             for i in range(1, len(keys))]
+    big = sum(1 for m in moves if abs(m) >= 1.0)
+    return {
+        "days": len(moves),
+        "avg_abs_daily_move_pct": round(statistics.fmean([abs(m) for m in moves]), 3),
+        "median_abs_daily_move_pct": round(statistics.median([abs(m) for m in moves]), 3),
+        "pct_days_move_over_1pct": round(big / len(moves) * 100, 1) if moves else None,
     }
 
 
@@ -399,11 +681,10 @@ async def run_backtest(config: SessionConfig | None = None,
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0, macro=True))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0))
     variants.append(simulate(h4, cfg, fee_side=fee_side + 0.0025, tp_r=3.0, macro=True))
-    # Bitpanda Leverage tokens (BTC2L on the same long signals, BTC1S on the
-    # bearish mirror signals). Helpdesk grid: 0 % entry, 1 % exit, daily
-    # financing 0.1 % of the leveraged notional (0.2 %/day of NAV for 2L,
-    # 0.1 %/day for 1S). "page" sensitivity: the token price pages display
-    # "frais de nuit 10 %" (read as 10 % p.a. of NAV) — the benign bound.
+    # Bitpanda Leverage tokens, multi-day holds (exact daily-rebalance NAV).
+    # Helpdesk grid: 0 % entry, 1 % exit, financing 0.1 %/day of the leveraged
+    # notional (0.2 %/day of NAV for 2L, 0.1 %/day for 1S); "page" sensitivity:
+    # the token pages display "frais de nuit 10 %" (read as 10 % p.a. of NAV).
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
                              token="2L", day_fee=0.002, exit_fee=0.01))
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
@@ -413,6 +694,10 @@ async def run_backtest(config: SessionConfig | None = None,
     variants.append(simulate(h4, cfg, fee_side=fee_side, tp_r=3.0,
                              token="1S", short=True, day_fee=0.10 / 365,
                              exit_fee=0.01))
+    # Intraday sleeve on the same window: same-day round trips on the tokens,
+    # flat before UTC midnight (no financing fee), capped 50 EUR/day.
+    intraday = [simulate_intraday(h1, cfg, mode=m) for m in INTRADAY_MODES]
+    intraday.append(simulate_intraday(h1, cfg, mode="orbboth", exit_fee=0.015))
     return {
         "bars": len(h4),
         "window_utc": [
@@ -428,5 +713,7 @@ async def run_backtest(config: SessionConfig | None = None,
         "raw_signals": raw_signals,
         "raw_short_signals": raw_short_signals,
         "fee_side_base_pct": round(fee_side * 100, 2),
+        "daily_move_stats": daily_stats(h1),
         "variants": variants,
+        "intraday": intraday,
     }

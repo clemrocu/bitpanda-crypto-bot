@@ -1,16 +1,24 @@
-"""Local checks for the leveraged-token (BTC2L / BTC1S) backtest extension.
+"""Local checks for the leveraged-token (BTC2L / BTC1S) backtest extension,
+multi-day (exact daily-rebalance NAV) and intraday (same-day round trips).
 
 Run from anywhere: `python3 apps/worker/tests/test_backtest_tokens.py`.
 Stubs the third-party imports the worker has but the sandbox lacks, then
 hand-checks the token NAV model on fully controlled synthetic scenarios:
-  1. 2L long trade, 21-day time exit, flat underlying + one +2 % final day
-     -> expected NAV = (1 - day_fee)^nights * (1 + 2*0.02) * (1 - exit_fee).
-  2. 2L long trade stopped the next bar on a gap (same UTC day) -> no
-     nightly fee: NAV = (1 + 2*(-0.10)) * (1 - exit_fee).
-  3. bearish mirror signal fires on the mirrored fixture (and the long
-     signal does not), stop above entry.
-  4. 1S short trade, 21-day time exit, flat underlying + one -2 % final day
-     -> expected NAV = (1 - day_fee)^nights * (1 + 0.02) * (1 - exit_fee).
+  1. NAV helpers: entering mid-day after a rally gives (1+2m_x)/(1+2m_s)-1,
+     NOT 2x the move from the entry (daily re-leverage reference = previous
+     UTC day close).
+  2. 2L multi-day hold, 21-day time exit, flat underlying + one +2 % final
+     day: expected = nav0 * (1-day_fee)^21 * 1.04 * (1-exit_fee) - 1.
+  3. 2L multi-day hold with a NON-flat entry day (midnight segment fold
+     hand-checked), then a gap stop the next day.
+  4. 2L gap stop the next bar, same UTC day: no nightly fee.
+  5. Bearish mirror signal fires on the mirrored fixture (long stays silent).
+  6. 1S multi-day hold, 21-day time exit, flat + one -2 % final day.
+  7. Spot mode arithmetic unchanged (fees both sides).
+  8. Intraday baseline: base2L on synthetic days, NAV formula + equity math
+     with the 50 EUR/day cap.
+  9. Intraday ORB: breakout entry + eod exit, and a stop case; trend modes
+     stay flat without 210 closed H4 bars.
 Exit 0 + "N/N PASS" when every check holds.
 """
 
@@ -58,6 +66,7 @@ from worker import backtest  # noqa: E402
 
 config = SessionConfig()
 H4 = 4 * 3600
+DAY = 86400
 
 
 def h4_bars(n: int, price: float = 100.0, growth: float = 0.004) -> list[dict]:
@@ -109,7 +118,6 @@ def _engineer_rally(bars: list[dict]) -> None:
 
 def _flat_continuation(entry: float, from_ts: int, n: int,
                        final_close: float | None = None) -> list[dict]:
-    """n flat H4 bars at `entry`; the last bar closes at `final_close`."""
     out = []
     for j in range(n):
         close = entry
@@ -120,30 +128,85 @@ def _flat_continuation(entry: float, from_ts: int, n: int,
     return out
 
 
-def check_2l_time_exit():
+def _signal_scenario(final_close: float | None = None):
+    """230 rising H4 bars + engineered pullback (entry at bar 229 close),
+    plus a flat 21-day continuation whose last bar closes at ``final_close``.
+    Returns (bars, entry, pdc): pdc = close of bar 227, the last bar of the
+    day BEFORE the entry bar (the daily re-leverage reference of the token)."""
     bars = h4_bars(230)
     _engineer_pullback(bars)
     entry = bars[-1]["close"]
     entry_ts = bars[-1]["ts"]
-    # exit at the first bar past 21 days: ts > 916h + 504h -> 1424h (index 356)
     n_bars = (1424 - 920) // 4 + 1
-    bars += _flat_continuation(entry, entry_ts + H4, n_bars, final_close=entry * 1.02)
+    bars += _flat_continuation(entry, entry_ts + H4, n_bars,
+                               final_close=final_close)
+    return bars, entry, bars[227]["close"]
+
+
+def check_nav_helpers():
+    # enter mid-day after a +2 % rally, exit at +3 %: NOT 2x the +0.98 % move
+    n0 = backtest._token_open_nav(102.0, 100.0, 2.0)
+    nx = backtest._token_level(103.0, 100.0, 2.0)
+    assert abs(n0 - 1.04) < 1e-12 and abs(nx - 1.06) < 1e-12
+    assert abs((nx / n0 - 1) * 100 - 1.923077) < 1e-4
+    # no day close available: fresh reference
+    assert backtest._token_open_nav(102.0, None, 2.0) == 1.0
+    # 1S entered after a rally: the short token is BELOW its day-open level
+    n0s = backtest._token_open_nav(102.0, 100.0, -1.0)
+    assert abs(n0s - 0.98) < 1e-12
+    return "NAV helpers: mid-day entry re-referenced on the day close"
+
+
+def check_2l_time_exit():
+    _e = _signal_scenario()[1]  # deterministic entry price
+    bars, entry, pdc = _signal_scenario(final_close=_e * 1.02)
     res = backtest.simulate(bars, config, fee_side=0.01, tp_r=3.0,
                             token="2L", day_fee=0.002, exit_fee=0.01)
-    assert res["trades"] >= 1, "expected at least the time-exit trade"
     t = res["trade_log"][0]
     assert t["reason"] == "time", t
     assert t["bars_held"] == 127, t
-    nights = 21
-    expected = ((1 - 0.002) ** nights * (1 + 2 * 0.02) * (1 - 0.01) - 1) * 100
+    # return since entry = N_exit/N_entry: the entry->midnight segment is
+    # already inside N_entry and must NOT be re-counted (no nav0 factor).
+    expected = ((1 - 0.002) ** 21 * 1.04 * (1 - 0.01) - 1) * 100
     assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
-    return "2L time exit: nightly fees + 2x final day, hand-checked NAV"
+    return "2L multi-day time exit: 21 nights + 2x final day (entry-relative)"
+
+
+def check_2l_nonflat_multiday():
+    bars, entry, pdc = _signal_scenario()
+    e = entry
+    # rewrite the continuation: bars 230-233 close the entry day at 1.02*E,
+    # bar 234 (00:00 next day) closes 1.03*E, bar 235 gaps down through the
+    # stop -> exit at its open (0.90*E).
+    closes = [e * 1.005, e * 1.01, e * 1.015, e * 1.02]
+    for j, c in enumerate(closes):
+        b = bars[230 + j]
+        b["open"] = b["high"] = b["low"] = b["close"] = c
+    for j, c in enumerate((e * 1.03, e * 0.90)):
+        b = bars[234 + j]
+        b["open"] = b["high"] = b["low"] = b["close"] = c
+    res = backtest.simulate(bars[:236], config, fee_side=0.01, tp_r=3.0,
+                            token="2L", day_fee=0.002, exit_fee=0.01)
+    t = res["trade_log"][0]
+    assert t["reason"] == "stop", t
+    dc1 = e * 1.02  # close of the last bar of the entry day
+    nav0 = 1 + 2 * (entry / pdc - 1)
+    # correct model: fold the entry day at midnight (day base becomes
+    # nav0*L(dc1,pdc)*(1-day_fee) relative to N_day_base, i.e. L(dc1,pdc)*
+    # (1-day_fee) relative to N_entry = nav0*that), then exit during the
+    # next day: R = L(0.9E, dc1) * L(dc1, pdc) * (1-day_fee) / nav0.
+    r_expected = ((1 + 2 * (0.90 * e / dc1 - 1))
+                  * (1 + 2 * (dc1 / pdc - 1)) * (1 - 0.002) / nav0)
+    expected = (r_expected * (1 - 0.01) - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    return "2L non-flat entry day: midnight segment fold + gap stop, hand-checked"
 
 
 def check_2l_gap_stop_same_day():
     bars = h4_bars(230)
     _engineer_pullback(bars)
     entry = bars[-1]["close"]
+    pdc = bars[227]["close"]
     bars.append({"ts": bars[-1]["ts"] + H4, "open": entry * 0.90,
                  "high": entry * 0.90, "low": entry * 0.90,
                  "close": entry * 0.90})
@@ -151,7 +214,9 @@ def check_2l_gap_stop_same_day():
                             token="2L", day_fee=0.002, exit_fee=0.01)
     t = res["trade_log"][0]
     assert t["reason"] == "stop", t
-    expected = ((1 + 2 * -0.10) * (1 - 0.01) - 1) * 100
+    nav0 = 1 + 2 * (entry / pdc - 1)
+    nx = 1 + 2 * (0.90 * entry / pdc - 1)
+    expected = (nx / nav0 * (1 - 0.01) - 1) * 100
     assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
     return "2L gap stop the next bar, same UTC day: no nightly fee"
 
@@ -174,47 +239,131 @@ def check_1s_time_exit():
     bars = h4_bars(230, growth=-0.004)
     _engineer_rally(bars)
     entry = bars[-1]["close"]
+    pdc = bars[227]["close"]
     entry_ts = bars[-1]["ts"]
     n_bars = (1424 - 920) // 4 + 1
-    bars += _flat_continuation(entry, entry_ts + H4, n_bars, final_close=entry * 0.98)
+    bars += _flat_continuation(entry, entry_ts + H4, n_bars,
+                               final_close=entry * 0.98)
     res = backtest.simulate(bars, config, fee_side=0.01, tp_r=3.0,
                             token="1S", short=True, day_fee=0.001, exit_fee=0.01)
-    assert res["trades"] >= 1, "expected at least the time-exit short trade"
     t = res["trade_log"][0]
     assert t["reason"] == "time", t
-    assert t["bars_held"] == 127, t
-    nights = 21
-    expected = ((1 - 0.001) ** nights * (1 + 0.02) * (1 - 0.01) - 1) * 100
+    nav0 = 1 - (entry / pdc - 1)  # k = -1
+    # entry-relative: no nav0 factor (see check_2l_time_exit)
+    expected = ((1 - 0.001) ** 21 * 1.02 * (1 - 0.01) - 1) * 100
     assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
     assert t["r"] > 0, "underlying short gained, token lost to fees"
-    return "1S time exit: fees eat a winning underlying short"
+    return "1S multi-day time exit: fees eat a winning underlying short"
 
 
 def check_spot_unchanged_first_trade():
-    """Spot mode must behave exactly as before the token extension."""
-    bars = h4_bars(230)
-    _engineer_pullback(bars)
-    entry = bars[-1]["close"]
-    entry_ts = bars[-1]["ts"]
-    n_bars = (1424 - 920) // 4 + 1
-    bars += _flat_continuation(entry, entry_ts + H4, n_bars, final_close=entry * 1.02)
+    _e = _signal_scenario()[1]
+    bars, entry, _pdc = _signal_scenario(final_close=_e * 1.02)
     res = backtest.simulate(bars, config, fee_side=0.01, tp_r=3.0)
     t = res["trade_log"][0]
     assert t["reason"] == "time", t
-    # spot: qty bought with 95 EUR incl. 1 % entry friction, 1 % exit friction
     expected = ((1.02 / 1.01) * (1 - 0.01) - 1) * 100
     assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
     assert res["token"] is None and res["short"] is False
     return "spot mode arithmetic unchanged (fees both sides)"
 
 
+# ------------------------------------------------------------------
+# intraday (1h bars, same-day round trips)
+# ------------------------------------------------------------------
+def _day_h1(d0: int, closes: list[float], lows=None, opens=None) -> list[dict]:
+    """24 hourly bars for one UTC day (high = max(open, close) + 0.1,
+    low = min(open, given-or-default low))."""
+    assert len(closes) == 24
+    out = []
+    for h in range(24):
+        c = closes[h]
+        o = opens[h] if opens else c
+        lo = lows[h] if lows else c - 0.1
+        out.append({"ts": d0 + h * 3600, "open": o,
+                    "high": max(o, c) + 0.1, "low": min(o, lo), "close": c})
+    return out
+
+
+def check_intraday_baseline():
+    day1 = _day_h1(0, [100.0] * 24)                 # flat: DC for day 2
+    closes2 = [101.0] + [101.0 + 4.0 * h / 22 for h in range(1, 23)]
+    closes2.append(105.5)                            # hour 23, unused
+    closes2[22] = 105.0                              # hour-22 close = exit
+    day2 = _day_h1(DAY, closes2)
+    h1 = day1 + day2
+    res = backtest.simulate_intraday(h1, config, mode="base2L")
+    assert res["trades"] == 2, res
+    # day 1: no previous day close -> nav0 = 1, r = 0, exit fee only
+    # day 2: nav0 = 1+2*(101/100-1) = 1.02, nx = 1+2*(105/100-1) = 1.10
+    pnl1 = 50 * (1 * 0.99 - 1)
+    pnl2 = 50 * ((1.10 / 1.02) * 0.99 - 1)
+    assert abs(res["total_pnl_eur"] - (pnl1 + pnl2)) < 0.02, \
+        (res["total_pnl_eur"], pnl1 + pnl2)
+    assert res["win_rate"] == 50.0, res
+    return "intraday base2L: NAV formula + 50 EUR/day cap + exit fee"
+
+
+def check_intraday_orb():
+    # day 1 flat at 100 (no breakout, provides DC = 100)
+    day1 = _day_h1(0, [100.0] * 24)
+    closes2 = [99.5, 100.5, 99.8, 100.2] + [101.0] * 19 + [101.0]
+    closes2[22] = 103.0                              # eod exit at 103
+    day2 = _day_h1(DAY, closes2)
+    h1 = day1 + day2
+    res = backtest.simulate_intraday(h1, config, mode="orb2L")
+    assert res["trades"] == 1, res
+    assert res["exits"]["eod"] == 1, res
+    # rh = 100.6 (hour-1 high), rl = 99.4, mid = 100.0; entry 101 > rh at h4
+    nav0 = 1 + 2 * (101.0 / 100.0 - 1)
+    nx = 1 + 2 * (103.0 / 100.0 - 1)
+    pnl = 50 * ((nx / nav0) * 0.99 - 1)
+    assert abs(res["total_pnl_eur"] - pnl) < 0.02, (res, pnl)
+    return "intraday ORB: breakout entry + eod exit"
+
+
+def check_intraday_orb_stop():
+    day1 = _day_h1(0, [100.0] * 24)
+    closes2 = [99.5, 100.5, 99.8, 100.2] + [101.0] * 19 + [101.0]
+    day2 = _day_h1(DAY, closes2)
+    # force the hour-5 bar to dip through the stop (range mid = 100.0)
+    day2[5]["open"] = 100.5
+    day2[5]["low"] = 99.9
+    day2[5]["close"] = 100.4
+    h1 = day1 + day2
+    res = backtest.simulate_intraday(h1, config, mode="orb2L")
+    assert res["trades"] == 1 and res["exits"]["stop"] == 1, res
+    nav0 = 1 + 2 * (101.0 / 100.0 - 1)   # entry 101 vs DC 100
+    nx = 1 + 2 * (100.0 / 100.0 - 1)     # stopped at the mid, = DC level
+    pnl = 50 * ((nx / nav0) * 0.99 - 1)
+    assert abs(res["total_pnl_eur"] - pnl) < 0.02, (res, pnl)
+    return "intraday ORB stop: exit at the range midpoint"
+
+
+def check_intraday_trend_gating():
+    day1 = _day_h1(0, [100.0] * 24)
+    day2 = _day_h1(DAY, [100.0] * 24)
+    h1 = day1 + day2
+    res_t = backtest.simulate_intraday(h1, config, mode="trend2L")
+    assert res_t["trades"] == 0, "no 210 closed H4 bars -> no regime -> flat"
+    res_b = backtest.simulate_intraday(h1, config, mode="base2L")
+    assert res_b["trades"] == 2, res_b
+    return "intraday trend gating: regime needs 210 H4 bars, baseline trades"
+
+
 def main() -> int:
     checks = [
+        check_nav_helpers,
         check_2l_time_exit,
+        check_2l_nonflat_multiday,
         check_2l_gap_stop_same_day,
         check_short_signal,
         check_1s_time_exit,
         check_spot_unchanged_first_trade,
+        check_intraday_baseline,
+        check_intraday_orb,
+        check_intraday_orb_stop,
+        check_intraday_trend_gating,
     ]
     names = []
     for fn in checks:

@@ -6,6 +6,11 @@ on:
 
 permissions: {}
 
+# NOTE: the repo must stay reachable by the Actions runner.
+# 2026-12-05: repo switched PUBLIC by Clement (same decision as etoro-agent-workflow
+# on 27/11): on a flagged Free account the runner cannot clone a PRIVATE repo
+# (checkout dies with 'repository not found', one 'Run failed' email per push).
+
 jobs:
   pure-checks:
     runs-on: ubuntu-latest

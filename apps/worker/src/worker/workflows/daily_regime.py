@@ -49,16 +49,22 @@ CRASH_TRIGGER_7D_PCT = -25.0
 REBOUND_TRIGGER_7D_PCT = 20.0
 CRASH_SHORT_10Y = -85
 REBOUND_MARGIN_10Y = 87
+# "chute en cours" state machine (short only while 7d <= -25 %, exit the
+# day the state ends), revision aba44bf: -64.2 % over 10 years, 14
+# trades, 3 winners (the two 2018 cascades), avg hold 2 days: the state
+# ends exactly at the V-bounce, so the short exits at the worst moment.
+CRASH_ONGOING_10Y = -64
 
 
 def _leveraged_advice(reg: dict) -> str:
     """Daily leveraged verdict, fed by the recent market data."""
     mom7 = reg.get("mom_7d_pct")
     if mom7 is not None and mom7 <= CRASH_TRIGGER_7D_PCT:
-        return (f"CHUTE BRUTALE (7j {mom7:+.0f} %) : short BTC1S NON "
-                f"({CRASH_SHORT_10Y} % sur 10 ans, 9 trades dont 1 "
-                f"liquidation : shorter le fond perd). Bot reste "
-                f"long/cash spot.")
+        return (f"CHUTE BRUTALE (7j {mom7:+.0f} %) : short BTC1S NON, "
+                f"meme en cours ({CRASH_ONGOING_10Y} % sur 10 ans, "
+                f"14 trades dont 3 gagnants : l'etat s'arrete au rebond "
+                f"en V, mars 2020 -30 % ; tenue 30 j : "
+                f"{CRASH_SHORT_10Y} %). Bot reste long/cash spot.")
     if mom7 is not None and mom7 >= REBOUND_TRIGGER_7D_PCT:
         return (f"REBOND PUISSANT (7j {mom7:+.0f} %) : marge 2x NON "
                 f"(+{REBOUND_MARGIN_10Y} % sur 10 ans mais DD 99,5 %, "

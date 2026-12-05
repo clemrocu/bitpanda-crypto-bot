@@ -97,23 +97,6 @@ def _signal_at(bars: list[dict], i: int, ind: Indicators, cfg) -> dict | None:
     return {"entry": entry, "stop": stop, "tp": entry + cfg.tp_r_multiple * dist}
 
 
-def _validate_indicators(bars: list[dict], ind: list[Indicators]) -> bool:
-    """Sampled check: incremental values == strategy.ema/atr on the prefix."""
-    for i in (215, len(bars) // 3, len(bars) // 2, len(bars) - 2, len(bars) - 1):
-        if i >= len(bars) or i < 215:
-            continue
-        prefix = bars[: i + 1]
-        closes = [b["close"] for b in prefix]
-        for p in (20, 50, 200):
-            if abs(strategy.ema(closes, p)[-1] - ind[i].e[p]) > 1e-9 * max(1.0, closes[-1]):
-                logger.error("backtest fidelity: EMA mismatch", bar=i, period=p)
-                return False
-        if abs(strategy.atr(prefix) - ind[i].atr()) > 1e-9 * max(1.0, closes[-1]):
-            logger.error("backtest fidelity: ATR mismatch", bar=i)
-            return False
-    return True
-
-
 # ------------------------------------------------------------------
 # simulation
 # ------------------------------------------------------------------
@@ -257,12 +240,29 @@ async def run_backtest(config: SessionConfig | None = None,
     h4 = strategy.to_h4(h1)
     if len(h4) < 260:
         return {"error": f"not enough closed H4 bars: {len(h4)}"}
-    ind = [Indicators(cfg.atr_period) for _ in range(len(h4))]
+    # Fidelity gate: the incremental EMA/ATR used by the simulation must equal
+    # strategy.ema/strategy.atr recomputed on the prefix, checked at sampled
+    # bars DURING the pass (the state is only valid at its own bar).
+    samples = {i for i in (215, len(h4) // 3, len(h4) // 2,
+                           len(h4) - 2, len(h4) - 1) if 215 <= i < len(h4)}
     run = Indicators(cfg.atr_period)
+    faithful = True
     for i, b in enumerate(h4):
         run.update(b, h4[i - 1]["close"] if i else None)
-        ind[i] = run
-    if not _validate_indicators(h4, ind):
+        if i not in samples:
+            continue
+        prefix = h4[: i + 1]
+        closes = [x["close"] for x in prefix]
+        tol = 1e-9 * max(1.0, closes[-1])
+        for p in (20, 50, 200):
+            if abs(strategy.ema(closes, p)[-1] - run.e[p]) > tol:
+                logger.error("backtest fidelity: EMA mismatch", bar=i, period=p)
+                faithful = False
+        ref = strategy.atr(prefix)
+        if ref is not None and abs(ref - run.atr()) > tol:
+            logger.error("backtest fidelity: ATR mismatch", bar=i)
+            faithful = False
+    if not faithful:
         return {"error": "indicator fidelity check failed"}
     first = h4[0]["ts"]
     last = h4[-1]["ts"]

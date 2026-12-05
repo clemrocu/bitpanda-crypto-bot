@@ -630,6 +630,31 @@ def check_daily_lev_events():
     return "daily lev events: crash/rebound triggers + time exit + wipeout"
 
 
+def check_crash_ongoing():
+    # ONGOING crash state: short while the 7-day return stays <= -25 %,
+    # exit the day the state ends (no blind 30-day hold)
+    bars = _day_bars(300, 100.0)
+    bars.append(_day(300, 74.0))    # 7d return -26 % -> crash state -> short
+    bars.append(_day(301, 74.0))   # 7d still -26 % -> state holds
+    bars.append(_day(302, 85.0))   # 7d -15 % -> state over -> exit at 85
+    bars.append(_day(303, 70.0))   # 7d -30 % -> a SECOND crash fires
+    bars.append(_day(304, 71.0))   # 7d -29 % -> holds
+    bars.append(_day(305, 80.0))   # 7d -20 % -> state over -> exit
+    res = backtest.simulate_daily_lev(bars, config,
+                                      mode="crash_ongoing_short_1s")
+    assert res["trades"] == 2 and res["liquidations"] == 0, res
+    t1, t2 = res["trade_log"]
+    assert t1["side"] == "short" and t1["days"] == 2, t1
+    expected1 = ((2 - 85.0 / 74.0) * (0.999 ** 2) * 0.99 - 1) * 100
+    assert abs(t1["pct"] - expected1) < 0.01, (t1["pct"], expected1)
+    assert t2["side"] == "short" and t2["days"] == 2, t2
+    # the plain crash mode (30-day hold) does NOT exit on day 302 there
+    res_hold = backtest.simulate_daily_lev(bars[:303], config,
+                                           mode="crash_short_1s")
+    assert res_hold["trades"] == 0, res_hold  # still inside the 30 days
+    return "crash_ongoing_short_1s: state machine entry/exit + re-entry"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -706,6 +731,7 @@ def main() -> int:
         check_daily_margin_2x,
         check_daily_lev_momo,
         check_daily_lev_events,
+        check_crash_ongoing,
         check_fusion_parse,
         check_daily_parity,
     ]

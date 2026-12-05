@@ -485,6 +485,70 @@ def check_daily_donchian():
     return "daily donchian55_20: breakout entry, channel exit"
 
 
+def check_daily_short_1s():
+    # mirror short on the daily regime: entry below the EMA200, exit above,
+    # 0.1 %/night financing + 1 % commission, hand-checked NAV path
+    bars = _day_bars(200, 100.0)
+    bars.append(_day(200, 90.0))    # close < EMA200 -> short at 90
+    bars.append(_day(201, 90.0))    # flat night 1
+    bars.append(_day(202, 90.0))    # flat night 2
+    bars.append(_day(203, 105.0))   # +16.67 % day, close > EMA200 -> exit
+    res = backtest.simulate_daily_lev(bars, config, mode="ema200_short_1s")
+    assert res["trades"] == 1 and res["liquidations"] == 0, res
+    t = res["trade_log"][0]
+    assert t["side"] == "short" and not t["liquidated"], t
+    expected = ((0.999 ** 2) * (5.0 / 6.0) * 0.999 * 0.99 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    assert t["days"] == 3, t
+    # forced close: a +100 % day against the 1x short wipes the NAV
+    bars2 = _day_bars(200, 100.0)
+    bars2.append(_day(200, 90.0))
+    bars2.append(_day(201, 180.0))
+    res2 = backtest.simulate_daily_lev(bars2, config, mode="ema200_short_1s")
+    assert res2["trades"] == 1 and res2["liquidations"] == 1, res2
+    t2 = res2["trade_log"][0]
+    assert t2["liquidated"] and t2["pct"] == -100.0, t2
+    assert res2["return_pct"] == -100.0, res2
+    return "daily ema200_short_1s: mirror round trip + forced close"
+
+
+def check_daily_margin_2x():
+    bars = _day_bars(200, 100.0)
+    bars.append(_day(200, 110.0))   # close > EMA200 -> 2x long at 110
+    bars.append(_day(201, 111.0))
+    bars.append(_day(202, 115.0))
+    bars.append(_day(203, 90.0))    # close < EMA200 -> exit at 90
+    res = backtest.simulate_daily_lev(bars, config, mode="ema200_margin_2x")
+    assert res["trades"] == 1 and res["liquidations"] == 0, res
+    t = res["trade_log"][0]
+    assert t["side"] == "long" and t["lev"] == 2.0 and not t["liquidated"], t
+    # eq/eq0 = 2*c/entry - 1 - 0.0018*days_held, then 0.3 % of notional
+    expected = ((2.0 * 90.0 / 110.0 - 1.0 - 0.0018 * 3)
+                - 0.003 * 2.0 * 90.0 / 110.0 - 1.0) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    assert t["days"] == 3, t
+    # forced liquidation: one -45 % day breaches the ~110 % margin level
+    bars2 = _day_bars(200, 100.0)
+    bars2.append(_day(200, 110.0))
+    bars2.append(_day(201, 60.0))
+    res2 = backtest.simulate_daily_lev(bars2, config, mode="ema200_margin_2x")
+    assert res2["trades"] == 1 and res2["liquidations"] == 1, res2
+    t2 = res2["trade_log"][0]
+    assert t2["liquidated"] and t2["pct"] < -90.0, t2
+    # the pessimistic funding variant only changes the funding rate
+    res_hi = backtest.simulate_daily_lev(bars, config,
+                                         mode="ema200_margin_2x_hi")
+    assert res_hi["trades"] == 1 and res_hi["liquidations"] == 0, res_hi
+    assert res_hi["trade_log"][0]["pct"] < t["pct"], "higher funding, worse"
+    # unknown mode refuses loudly
+    try:
+        backtest.simulate_daily_lev(bars, config, mode="nope")
+        raise AssertionError("unknown mode must raise")
+    except ValueError:
+        pass
+    return "daily ema200_margin_2x: funding + close fee + liquidation"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -557,6 +621,8 @@ def main() -> int:
         check_daily_sma200_filter,
         check_daily_cross50_200,
         check_daily_donchian,
+        check_daily_short_1s,
+        check_daily_margin_2x,
         check_fusion_parse,
         check_daily_parity,
     ]

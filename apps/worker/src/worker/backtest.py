@@ -693,6 +693,158 @@ DAILY_MODES = ("sma200_filter", "ema200_filter", "cross50_200",
                "donchian55_20")
 DAILY_RANGE = "10y"
 
+# Leveraged overlays of the SAME pre-registered ema200_filter regime, on
+# the two leveraged vehicles Bitpanda offers. Fee grids are the official
+# helpdesk ones (no tuning): BTC1S = 1x short L-Token, 0 % entry, 1 % exit
+# commission, 0.1 %/night financing of NAV, forced close at -50 % NAV;
+# Margin 2x = 0 % opening, 0.03 %/4 h funding of the borrowed amount
+# (0.18 %/day; "_hi" reads the marketing rounding as a pessimistic
+# 0.3 %/day), 0.3 % closing fee on position value, forced liquidation
+# below ~110 % margin level (equity <= 10 % of the borrowed amount),
+# 1 % liquidation fee, negative-balance protection.
+DAILY_LEV_MODES = ("ema200_short_1s", "ema200_margin_2x",
+                   "ema200_margin_2x_hi")
+DAILY_LEV_SPEC = {
+    "ema200_short_1s": {"side": "short", "night_fee": 0.001,
+                        "exit_fee": 0.01},
+    "ema200_margin_2x": {"side": "long", "lev": 2.0, "day_fee": 0.0018,
+                        "exit_fee": 0.003},
+    "ema200_margin_2x_hi": {"side": "long", "lev": 2.0, "day_fee": 0.003,
+                            "exit_fee": 0.003},
+}
+
+
+def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
+                       ) -> dict[str, Any]:
+    """Leveraged overlays of the winning ema200_filter daily regime.
+
+    Same regime flag as the live strategy (close vs the incrementally
+    seeded EMA200, strict comparisons). Unlike the spot mode (which keeps
+    its validated warm-up behavior), entries only start after the full
+    200-bar EMA warm-up: the advisory must not trade seed noise. The
+    short overlay is the exact mirror of the long one (short while
+    close < EMA200). Evidence for the push advisory only: the API cannot
+    trade margin and L-Tokens need manual terms acceptance, so the bot
+    never executes these.
+
+    Daily-granularity model: liquidation barriers are checked at each
+    daily close, intraday paths are not simulated (a real forced close
+    can only be worse). Equity is floored at 0 (negative-balance
+    protection on both vehicles).
+    """
+    if mode not in DAILY_LEV_SPEC:
+        raise ValueError(f"unknown leveraged daily mode: {mode}")
+    spec = DAILY_LEV_SPEC[mode]
+    short = spec["side"] == "short"
+    closes: list[float] = []
+    e200: float | None = None
+    equity = cfg.max_notional_eur
+    peak = equity
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    in_market = 0
+    liquidations = 0
+    eq_list: list[float] = []
+
+    for i, b in enumerate(bars):
+        c = b["close"]
+        closes.append(c)
+        e200 = c if e200 is None else (
+            c * (2.0 / 201) + e200 * (1 - 2.0 / 201))
+        want_long = e200 is not None and c > e200
+        want_short = e200 is not None and c < e200
+        if pos is not None:
+            if short:
+                r = c / pos["prev_close"] - 1.0
+                pos["prev_close"] = c
+                nav = pos["nav"] * (1 - r) * (1 - spec["night_fee"])
+                if nav <= 0.0:  # negative-balance protection
+                    nav = 0.0
+                forced = nav <= 0.5 * pos["eq0"]
+                if forced or want_long:
+                    proceeds = nav * (1 - spec["exit_fee"])
+                    _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
+                    trades[-1]["side"] = "short"
+                    trades[-1]["liquidated"] = bool(forced)
+                    liquidations += int(forced)
+                    equity = proceeds
+                    pos = None
+                else:
+                    pos["nav"] = nav
+                    equity = nav
+            else:
+                days_held = i - pos["i"]
+                notional = spec["lev"] * pos["eq0"] * (c / pos["entry"])
+                debt = pos["eq0"] * (1 + spec["day_fee"] * days_held)
+                eq = notional - debt
+                forced = eq <= 0.10 * pos["eq0"]
+                if forced or not want_long:
+                    if forced:
+                        eq = max(0.0, eq - 0.01 * notional)
+                    proceeds = max(0.0, eq - spec["exit_fee"] * notional)
+                    _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
+                    trades[-1]["side"] = "long"
+                    trades[-1]["lev"] = spec["lev"]
+                    trades[-1]["liquidated"] = bool(forced)
+                    liquidations += int(forced)
+                    equity = proceeds
+                    pos = None
+                else:
+                    equity = eq
+        if pos is None:
+            if i < 200:
+                pass  # full EMA200 warm-up: the advisory never trades seed noise
+            elif short and want_short:
+                pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,
+                       "eq0": equity, "nav": equity, "prev_close": c}
+            elif not short and want_long:
+                pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,
+                       "eq0": equity, "prev_close": c}
+        if pos is not None:
+            in_market += 1
+        mtm = equity
+        peak = max(peak, mtm)
+        max_dd = max(max_dd, (peak - mtm) / peak)
+        eq_list.append(mtm)
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    yearly: dict[int, list[float]] = {}
+    for j, b in enumerate(bars):
+        yr = datetime.fromtimestamp(b["ts"], timezone.utc).year
+        if yr not in yearly:
+            yearly[yr] = [eq_list[j - 1] if j else eq_list[0], eq_list[j]]
+        yearly[yr][1] = eq_list[j]
+    days_total = max(1, (bars[-1]["ts"] - bars[0]["ts"]) / 86400) if bars else 1
+    bh = (closes[-1] / closes[0] - 1) * 100 if bars else 0.0
+    years_n = days_total / 365.0
+    return {
+        "mode": mode,
+        "bars": len(bars),
+        "window_utc": [
+            datetime.fromtimestamp(bars[0]["ts"], timezone.utc).isoformat(),
+            datetime.fromtimestamp(bars[-1]["ts"], timezone.utc).isoformat(),
+        ] if bars else None,
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "avg_hold_days": round(statistics.fmean(
+            [t["days"] for t in trades]), 1) if trades else None,
+        "total_pnl_eur": round(equity - cfg.max_notional_eur, 2),
+        "return_pct": round((equity / cfg.max_notional_eur - 1) * 100, 2),
+        "cagr_pct": round(((equity / cfg.max_notional_eur)
+                           ** (1 / years_n) - 1) * 100, 2) if years_n else None,
+        "buyhold_pct": round(bh, 2),
+        "buyhold_cagr_pct": round((((closes[-1] / closes[0])
+                                    ** (1 / years_n)) - 1) * 100, 2)
+        if bars and closes[0] > 0 else None,
+        "max_dd_pct": round(max_dd * 100, 2),
+        "in_market_pct": round(in_market / max(1, len(bars)) * 100, 1),
+        "liquidations": liquidations,
+        "yearly_returns_pct": {str(k): round((v[1] / v[0] - 1) * 100, 1)
+                               for k, v in sorted(yearly.items())},
+        "trade_log": trades,
+    }
+
 
 def simulate_daily(bars: list[dict], cfg, *, fee_side: float = 0.01,
                    mode: str = "sma200_filter") -> dict[str, Any]:
@@ -972,6 +1124,10 @@ async def run_backtest(config: SessionConfig | None = None,
     daily = ([simulate_daily(d1, cfg, fee_side=fee_side, mode=m)
               for m in DAILY_MODES] if len(d1) >= 400
              else [{"error": f"not enough daily bars: {len(d1)}"}])
+    if len(d1) >= 400:
+        # leveraged overlays of the same regime (advisory evidence only)
+        daily += [simulate_daily_lev(d1, cfg, mode=m)
+                  for m in DAILY_LEV_MODES]
     # Fusion vs Yahoo source agreement (only when the Fusion key is bound):
     # closes, EMA200 and regime flag on the common window, so switching the
     # live daily source to Fusion is validated on measured data first.

@@ -111,11 +111,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
     losses, 1 buy per day. LONG ONLY, all-in, budget compounded.
     ``trail``: no fixed TP, exit when a bar closes under the EMA20.
     """
-    ind = [Indicators(cfg.atr_period) for _ in range(len(bars))]
-    run = Indicators(cfg.atr_period)
-    for i, b in enumerate(bars):
-        run.update(b, bars[i - 1]["close"] if i else None)
-        ind[i] = run
+    ind = Indicators(cfg.atr_period)
     equity = cfg.max_notional_eur
     peak = equity
     max_dd = 0.0
@@ -129,6 +125,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
     start_i = 0
     for i in range(len(bars)):
         b = bars[i]
+        ind.update(b, bars[i - 1]["close"] if i else None)
         if pos is not None:
             in_market_bars += 1
             exit_price = reason = None
@@ -140,7 +137,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 exit_price, reason = b["open"], "tp"
             elif pos["tp"] is not None and b["high"] >= pos["tp"]:
                 exit_price, reason = pos["tp"], "tp"
-            elif trail and b["close"] < ind[i].e[20] and i > pos["bar"]:
+            elif trail and b["close"] < ind.e[20] and i > pos["bar"]:
                 exit_price, reason = b["close"], "trail"
             elif b["ts"] - pos["ts"] > cfg.max_holding_days * 86400:
                 exit_price, reason = b["close"], "time"
@@ -171,7 +168,7 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
                 peak = max(peak, mtm)
                 max_dd = max(max_dd, (peak - mtm) / peak)
         else:
-            sig = _signal_at(bars, i, ind[i], cfg)
+            sig = _signal_at(bars, i, ind, cfg)
             can = (sig is not None and b["ts"] > paused_until
                    and b["ts"] - last_sell_ts >= cfg.cooldown_after_sell_hours * 3600)
             day = datetime.fromtimestamp(b["ts"], timezone.utc).date().isoformat()

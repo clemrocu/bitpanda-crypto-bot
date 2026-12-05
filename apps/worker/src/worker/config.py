@@ -41,6 +41,13 @@ class SessionConfig(BaseModel):
     # history = ~730 closes, EMA200 fully converged.
     yahoo_daily_range: str = "2y"
     daily_bars_min: int = 200       # EMA200 warm-up floor for a live signal
+    # daily data source: "fusion" = venue-native candles from Bitpanda
+    # Fusion (needs the bitpanda_fusion secret bound; automatic fallback to
+    # the Yahoo 1h aggregation on any read failure), "yahoo" = the 1h
+    # aggregation only. The backtest's fusion_parity section tracks their
+    # agreement so the choice stays grounded in measured data.
+    daily_source: str = "fusion"
+    fusion_pair: str = "BTC-EUR"
 
     # signal (H4 trend + pullback, LONG only)
     zone_atr: float = 1.5           # pullback zone depth below EMA20 (far edge)

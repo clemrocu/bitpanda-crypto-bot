@@ -51,6 +51,7 @@ class PollResult(BaseModel):
     ema200_daily: float | None = None
     daily_close: float | None = None
     daily_distance_pct: float | None = None
+    daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
     swing_signal: bool | None = None
 
 
@@ -133,6 +134,7 @@ class BtcPoll:
                 ema200_daily=reg.get("ema200"),
                 daily_close=reg.get("close"),
                 daily_distance_pct=reg.get("distance_pct"),
+                daily_source=daily.get("source"),
                 swing_signal=decision.get("swing_signal"),
             )
 

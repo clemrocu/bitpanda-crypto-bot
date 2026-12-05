@@ -35,6 +35,7 @@ import httpx
 import structlog
 from mistralai import workflows
 
+from worker import fusion as fusion_lib
 from worker import strategy
 from worker.config import SessionConfig
 
@@ -819,6 +820,47 @@ def _daily_close_trade(trades: list, pos: dict, exit_price: float,
     })
 
 
+def daily_parity(yahoo_bars: list[dict], fusion_bars: list[dict]) -> dict[str, Any]:
+    """Source agreement: Fusion candles vs the Yahoo daily series on their
+    common window: closes, EMA200 and the ema200_filter want-flag. Pure;
+    grounds the daily_source decision in measured data instead of vibes."""
+    y = {b["ts"]: b["close"] for b in yahoo_bars}
+    f = {b["ts"]: b["close"] for b in fusion_bars}
+    common = sorted(set(y) & set(f))
+    if len(common) < 30:
+        return {"error": f"only {len(common)} common days"}
+    ycloses = [y[t] for t in common]
+    fcloses = [f[t] for t in common]
+    diffs = [abs(fcloses[i] - ycloses[i]) / ycloses[i]
+             for i in range(len(common))]
+    out: dict[str, Any] = {
+        "common_days": len(common),
+        "first_day": datetime.fromtimestamp(
+            common[0], timezone.utc).date().isoformat(),
+        "last_day": datetime.fromtimestamp(
+            common[-1], timezone.utc).date().isoformat(),
+        "close_diff_max_pct": round(max(diffs) * 100, 3),
+        "close_diff_mean_pct": round(statistics.fmean(diffs) * 100, 4),
+        "fusion_anchored_utc_midnight": all(t % 86400 == 0 for t in common),
+        "close_yahoo": round(ycloses[-1], 2),
+        "close_fusion": round(fcloses[-1], 2),
+    }
+    if len(common) >= 210:  # EMA200 has warmed up on the common window
+        ye = strategy.ema(ycloses, 200)
+        fe = strategy.ema(fcloses, 200)
+        mism = sum(1 for i in range(199, len(common))
+                   if (ycloses[i] > ye[i]) != (fcloses[i] > fe[i]))
+        out.update({
+            "ema200_yahoo": round(ye[-1], 2),
+            "ema200_fusion": round(fe[-1], 2),
+            "want_long_yahoo": ycloses[-1] > ye[-1],
+            "want_long_fusion": fcloses[-1] > fe[-1],
+            "want_flag_mismatches": mism,
+            "want_flag_mismatch_pct": round(mism / (len(common) - 199) * 100, 2),
+        })
+    return out
+
+
 async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     async with httpx.AsyncClient(timeout=60) as http:
@@ -930,6 +972,19 @@ async def run_backtest(config: SessionConfig | None = None,
     daily = ([simulate_daily(d1, cfg, fee_side=fee_side, mode=m)
               for m in DAILY_MODES] if len(d1) >= 400
              else [{"error": f"not enough daily bars: {len(d1)}"}])
+    # Fusion vs Yahoo source agreement (only when the Fusion key is bound):
+    # closes, EMA200 and regime flag on the common window, so switching the
+    # live daily source to Fusion is validated on measured data first.
+    fusion_parity = None
+    fusion_key = fusion_lib.fusion_api_key()
+    if fusion_key:
+        try:
+            fbars = await fusion_lib.fetch_daily(
+                cfg.fusion_pair, min_bars=250, api_key=fusion_key)
+            fusion_parity = (daily_parity(d1, fbars) if len(d1) >= 400
+                             else {"error": "yahoo daily series too short"})
+        except (httpx.HTTPError, RuntimeError) as exc:
+            fusion_parity = {"error": str(exc)[:160]}
     return {
         "bars": len(h4),
         "window_utc": [
@@ -949,4 +1004,5 @@ async def run_backtest(config: SessionConfig | None = None,
         "variants": variants,
         "intraday": intraday,
         "daily": daily,
+        "fusion_parity": fusion_parity,
     }

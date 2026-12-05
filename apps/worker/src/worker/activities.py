@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from env.bitpanda import env as bitpanda_env
 from worker import bitpanda as bitpanda_lib
+from worker import fusion as fusion_lib
 from worker import rules, strategy
 from worker.config import SessionConfig
 
@@ -248,11 +249,27 @@ async def read_market(config: SessionConfig) -> dict[str, Any]:
 # ------------------------------------------------------------------
 @workflows.activity(start_to_close_timeout=TIMEOUT)
 async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
-    """Closed UTC daily bars + the EMA200 regime computed on them. Daily
-    bars are aggregated from the FRESH 1h feed (Yahoo's own 1d interval
-    lags by hours): a UTC day closes at 00:00 UTC and is complete here
-    within one poll, the exact boundary of the validated backtest. Days
-    with missing hours never produce a signal."""
+    """Closed UTC daily bars + the EMA200 regime computed on them.
+
+    Primary: venue-native Fusion candles (a Bitpanda order book, served
+    fresh, no Yahoo 1d lag). Fallback on any read failure: daily bars
+    aggregated from the fresh 1h Yahoo feed. Decisions happen on closed
+    days only, either way; ``source`` records which feed was used."""
+    fusion_error: str | None = None
+    key = fusion_lib.fusion_api_key()
+    if config.daily_source == "fusion" and key:
+        try:
+            bars = await fusion_lib.fetch_daily(
+                config.fusion_pair, min_bars=config.daily_bars_min,
+                api_key=key)
+        except (httpx.HTTPError, RuntimeError) as exc:
+            bars, fusion_error = [], f"fusion unreadable ({exc})"
+        if bars:
+            regime = strategy.daily_regime(bars, min_bars=config.daily_bars_min)
+            return {"daily_bars": len(bars), "regime": regime,
+                    "source": "fusion",
+                    "read_error": None if regime else "insufficient daily history"}
+        fusion_error = fusion_error or "fusion: no closed daily bars"
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{config.yahoo_symbol}"
     params = {"interval": config.yahoo_interval, "range": config.yahoo_daily_range}
     async with httpx.AsyncClient(timeout=30) as http:
@@ -260,11 +277,17 @@ async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
             res = await http.get(url, params=params,
                                  headers={"User-Agent": YAHOO_UA})
         except httpx.HTTPError:
-            return {"daily_bars": 0, "regime": None,
-                    "read_error": "yahoo network"}
+            out = {"daily_bars": 0, "regime": None, "source": "yahoo",
+                   "read_error": "yahoo network"}
+            if fusion_error:
+                out["fusion_error"] = fusion_error
+            return out
     if res.status_code != 200:
-        return {"daily_bars": 0, "regime": None,
-                "read_error": f"yahoo HTTP {res.status_code}"}
+        out = {"daily_bars": 0, "regime": None, "source": "yahoo",
+               "read_error": f"yahoo HTTP {res.status_code}"}
+        if fusion_error:
+            out["fusion_error"] = fusion_error
+        return out
     try:
         result = res.json()["chart"]["result"][0]
         ts = result["timestamp"]
@@ -280,10 +303,17 @@ async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
         h1.sort(key=lambda b: b["ts"])
         bars = strategy.to_d1(h1)
     except (KeyError, IndexError, TypeError, ValueError):
-        return {"daily_bars": 0, "regime": None, "read_error": "yahoo parse"}
+        out = {"daily_bars": 0, "regime": None, "source": "yahoo",
+               "read_error": "yahoo parse"}
+        if fusion_error:
+            out["fusion_error"] = fusion_error
+        return out
     regime = strategy.daily_regime(bars, min_bars=config.daily_bars_min)
-    return {"daily_bars": len(bars), "regime": regime,
-            "read_error": None if regime else "insufficient daily history"}
+    out = {"daily_bars": len(bars), "regime": regime, "source": "yahoo",
+           "read_error": None if regime else "insufficient daily history"}
+    if fusion_error:
+        out["fusion_error"] = fusion_error
+    return out
 
 
 @workflows.activity(start_to_close_timeout=TIMEOUT)

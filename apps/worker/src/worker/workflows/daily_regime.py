@@ -34,6 +34,7 @@ class DailyResult(BaseModel):
     daily_distance_pct: float | None = None
     last_day: str | None = None
     daily_bars: int | None = None
+    daily_source: str | None = None   # "fusion" (primary) or "yahoo" (fallback)
     position_qty: float | None = None
     swing_signal: bool | None = None   # secondary H4 candidate, log only
     notified: bool = False
@@ -100,6 +101,7 @@ class DailyRegime:
             daily_distance_pct=dist,
             last_day=reg.get("last_day"),
             daily_bars=daily.get("daily_bars"),
+            daily_source=daily.get("source"),
             position_qty=qty or None,
             swing_signal=decision.get("swing_signal"),
             notified=delivered,

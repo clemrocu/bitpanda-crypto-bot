@@ -67,6 +67,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 from worker import strategy  # noqa: E402
 from worker.config import SessionConfig  # noqa: E402
 from worker import backtest  # noqa: E402
+from worker import fusion  # noqa: E402
 
 config = SessionConfig()
 H4 = 4 * 3600
@@ -484,6 +485,58 @@ def check_daily_donchian():
     return "daily donchian55_20: breakout entry, channel exit"
 
 
+def check_fusion_parse():
+    payload = [
+        {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
+         "close": 100.5, "volume": 1.0},
+        {"timestamp": 86400 * 2, "open": 99.0, "high": 100.0, "low": 98.0,
+         "close": 99.5, "volume": 2.0},
+        {"timestamp": "oops", "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0},
+        {"timestamp": 86400 * 5, "open": None, "high": 1.0, "low": 1.0,
+         "close": 1.0},
+    ]
+    bars = fusion.parse_candles(payload)
+    assert [b["ts"] for b in bars] == [86400 * 2, 86400 * 3], \
+        "oldest first, invalid rows dropped"
+    assert fusion.parse_candles({"not": "a list"}) == []
+    # closed days only, same convention as the Yahoo 1h aggregation
+    partial = dict(bars[-1], ts=86400 * 9)
+    closed = fusion.closed_daily(bars + [partial], 86400 * 9 + 3600.0)
+    assert [b["ts"] for b in closed] == [86400 * 2, 86400 * 3], \
+        "partial day dropped"
+    assert fusion.anchored_utc_midnight(bars), "midnight-anchored bars"
+    off = [dict(bars[0], ts=bars[0]["ts"] + 13 * 3600)]
+    assert not fusion.anchored_utc_midnight(off), "off-anchor detected"
+    return "fusion parse_candles/closed_daily/anchoring"
+
+
+def check_daily_parity():
+    yahoo = _day_bars(260, 100.0)
+    # identical series: zero deviation, flags agree everywhere
+    res = backtest.daily_parity(yahoo, yahoo)
+    assert res["common_days"] == 260 and res["close_diff_max_pct"] == 0.0, res
+    assert res["want_flag_mismatches"] == 0, res
+    assert res["fusion_anchored_utc_midnight"] is True, res
+    # +1 % on every Fusion close: measured, flags still agree (far from EMA)
+    shifted = [dict(b, close=b["close"] * 1.01) for b in yahoo]
+    res2 = backtest.daily_parity(yahoo, shifted)
+    assert abs(res2["close_diff_max_pct"] - 1.0) < 0.001, res2
+    assert res2["want_flag_mismatches"] == 0, res2
+    # razor-thin divergence right at the EMA200 boundary: flags disagree,
+    # the mismatch is visible instead of silently flipping the signal
+    ya = _day_bars(260, 100.0)
+    fu = _day_bars(260, 100.0)
+    ya[-1]["close"], ya[-2]["close"] = 100.5, 100.4
+    fu[-1]["close"], fu[-2]["close"] = 99.5, 99.6
+    res3 = backtest.daily_parity(ya, fu)
+    assert res3["want_flag_mismatches"] >= 1, res3
+    assert res3["want_long_yahoo"] is True and res3["want_long_fusion"] is False
+    # disjoint windows -> explicit error, never a silent empty comparison
+    moved = [dict(b, ts=b["ts"] + 10 * 86400) for b in yahoo[:5]]
+    assert "error" in backtest.daily_parity(yahoo[:5], moved), "disjoint"
+    return "daily_parity (fusion vs yahoo agreement)"
+
+
 def main() -> int:
     checks = [
         check_nav_helpers,
@@ -504,6 +557,8 @@ def main() -> int:
         check_daily_sma200_filter,
         check_daily_cross50_200,
         check_daily_donchian,
+        check_fusion_parse,
+        check_daily_parity,
     ]
     names = []
     for fn in checks:

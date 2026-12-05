@@ -10,9 +10,15 @@ Fidelity: the incremental EMA/ATR recomputations are mathematically identical
 to strategy.ema/strategy.atr applied to the growing prefix of bars; the
 activity validates this against the real functions on sampled bars before
 trusting the simulation, and returns an error instead of results otherwise.
+
+The short_breakdown section is the pre-registered study of the
+"Trend-Filtered Breakdown" spec (BTC1S, locked with Clement on 2026-12-05
+BEFORE any result was seen). Nothing in it may be tuned after the results
+are read: the report is rendered as-is and the go/no-go belongs to Clement.
 """
 
 import statistics
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -403,6 +409,666 @@ def daily_parity(yahoo_bars: list[dict], fusion_bars: list[dict]) -> dict[str, A
     return out
 
 
+# ------------------------------------------------------------------
+# Trend-Filtered Breakdown — short study on BTC1S (spec locked a priori,
+# validated by Clement on 2026-12-05 BEFORE any result was seen)
+# ------------------------------------------------------------------
+# Vehicle: BTC1S (Bitpanda Leverage -1x token, DAILY replication, reset at
+# 00:00 UTC; 0 % entry fee, 1 % per sold leg, 0.1 % per night, forced
+# close at -50 % NAV). All trade levels are BTC/EUR underlying levels.
+#
+# Pre-registered protocol (steps 1-5):
+#   1. Regime: last closed daily close strictly under EMA200(1D) and the
+#      EMA50(4H) flat or falling (<= its value 3 H4 bars ago). No regime,
+#      no short: bear traps in uptrends are the main risk.
+#   2. Structure: S = rolling low of the last 10 closed days, tested at
+#      least twice within 30 days (low <= S*1.005). Free drop to the next
+#      weekly major support (lowest low of the last 26 weeks) must be
+#      >= 6 % when that support sits below S; when the breakdown IS at
+#      26-week lows there is no visible weekly support below and the
+#      potential is open.
+#   3. Breakdown + entry, classified by the volume of the breakdown bar
+#      vs the SMA20 of the H4 volume:
+#        1.2x-3.0x  immediate entry at the close
+#        1.0x-1.2x  retest within 6 H4 bars: wick back into
+#                    S*[0.995, 1.005], close < S, RSI <= 48 (a wick
+#                    >= 40 % of the bar's range is logged, not required);
+#                    cancelled by a close above S*1.005 or expiry
+#        > 3.0x     climax: pullback between bars +2 and +9 into the
+#                    38.2 % retrace of the climax candle (or the
+#                    EMA20(4H) if shallower), rebound on volume < SMA20,
+#                    RSI back in [30, 48], first red close in the zone;
+#                    cancelled if the climax high is exceeded or expiry.
+#                    A fresh qualifying breakdown bar re-arms the state.
+#      Breakdown bar: H4 close <= S*0.999, close under EMA50(4H),
+#      RSI14(4H) in [28, 45] (below 28 = oversold rebound risk).
+#   4. Two-leg management: TP1 at -5 % sells 50 % and moves the leg-2
+#      stop to the sliding breakeven (+1.5 % over entry for nights 1-5,
+#      +1.6/1.7/1.8 % on nights 6/7/8; a TP1 taken at night 6+ sets
+#      +1.8 % immediately). TP2: just above the weekly major support when
+#      it falls in the -8 %..-10 % zone, else 2.5 x ATR14(1D) projected
+#      from the entry, always clamped to [-8 %, -10 %]. Extension to
+#      -12 % when the -10 % level breaks with volume > 2x SMA20 and
+#      RSI(4H) > 25 (included per Clement's decision). Early leg-2 exit
+#      on a bullish RSI(4H) divergence once -6 % is reached (a new
+#      12-bar closing low whose RSI is higher than at the previous
+#      12-bar closing low). Stops: structural = H4 close above S*1.005
+#      (climax entries: above the pullback high * 1.005, capped at +3 %
+#      over entry); catastrophe wick stop = entry x (1 + min(max(3.5 %,
+#      1.5 x ATR14(4H)); 4.0 %)); time = 8 cumulative nights, sell the
+#      remainder at market. Intra-bar priority: catastrophe > TP wicks >
+#      night accrual > close-based stops.
+#   5. Sizing: 2 % of capital risked per trade against the worst-case
+#      net loss (catastrophe 4 % + 1 % exit fee + 3 nights = 5.3 % of
+#      notional), capped at the API key's 50 EUR daily buy limit; one
+#      position at a time, one entry per UTC day. Costs are the exact
+#      BTC1S costs (0 % in, 1 % per leg out, 0.1 % per night at the
+#      00:00 UTC reset; entering at a bar that closes at 00:00 UTC skips
+#      that night's fee, entering at any other close pays it, matching
+#      the "enter just after 23:05 CET" economics).
+#
+# Nothing below may be tuned after the results are read.
+
+SHORT_DAILY_WARMUP = 200     # closed daily bars before EMA200 is trusted
+SHORT_H4_WARMUP = 210        # closed H4 bars before any signal
+SHORT_H4 = 14400
+SHORT_DAY = 86400
+
+
+@dataclass(frozen=True)
+class ShortSpec:
+    # step 1: regime
+    ema50_lag: int = 3
+    # step 2: structure
+    support_days: int = 10
+    touch_days: int = 30
+    touch_tol: float = 0.005
+    weekly_days: int = 182
+    min_potential: float = 0.06
+    # step 3: breakdown + entry classes
+    breakdown_pen: float = 0.001
+    rsi_lo: float = 28.0
+    rsi_hi: float = 45.0
+    vol_imm_lo: float = 1.2
+    vol_imm_hi: float = 3.0
+    vol_floor: float = 1.0
+    retest_window: int = 6
+    retest_band: tuple = (0.995, 1.005)
+    retest_rsi_max: float = 48.0
+    pullback_min_lag: int = 2
+    pullback_window: int = 9
+    fib_lo: float = 0.382
+    pullback_rsi_lo: float = 30.0
+    pullback_rsi_hi: float = 48.0
+    # step 4: two-leg management
+    tp1_frac: float = 0.05
+    be_fracs: tuple = (0.015, 0.016, 0.017, 0.018)
+    tp2_bounds: tuple = (0.08, 0.10)
+    tp2_atr_mult: float = 2.5
+    tp2_anchor_prem: float = 1.002
+    tp2_ext_frac: float = 0.12
+    tp2_ext_vol: float = 2.0
+    tp2_ext_rsi_min: float = 25.0
+    div_window: int = 12
+    div_after_frac: float = 0.06
+    struct_prem: float = 0.005
+    climax_stop_cap: float = 0.03
+    cat_min: float = 0.035
+    cat_atr_mult: float = 1.5
+    cat_max: float = 0.04
+    max_nights: int = 8
+    # step 5: sizing + costs
+    risk_frac: float = 0.02
+    worst_loss_frac: float = 0.053
+    notional_cap: float = 50.0
+    fee_out: float = 0.01
+    fee_night: float = 0.001
+
+
+class ShortH4:
+    """Incremental H4 state for the short study: EMA20/50 (the 50 kept as
+    a history for the flat-or-falling test), Wilder RSI14 (history kept
+    for the divergence test), SMA20 of the H4 volume, Wilder ATR14."""
+
+    def __init__(self) -> None:
+        self.k20 = 2.0 / 21.0
+        self.k50 = 2.0 / 51.0
+        self.e20: float | None = None
+        self.e50: float | None = None
+        self.e50_hist: list[float] = []
+        self.rsi_hist: list[float | None] = []
+        self._prev_close: float | None = None
+        self._g: float | None = None
+        self._l: float | None = None
+        self._seed: list[tuple[float, float]] = []
+        self.vols: list[float] = []
+        self.trs: list[float] = []
+        self._atr: float | None = None
+
+    def update(self, bar: dict) -> None:
+        c = float(bar["close"])
+        self.e20 = c if self.e20 is None else c * self.k20 + self.e20 * (1 - self.k20)
+        self.e50 = c if self.e50 is None else c * self.k50 + self.e50 * (1 - self.k50)
+        self.e50_hist.append(self.e50)
+        if self._prev_close is None:
+            self.rsi_hist.append(None)
+        else:
+            ch = c - self._prev_close
+            g, l = max(ch, 0.0), max(-ch, 0.0)
+            if self._g is None:
+                self._seed.append((g, l))
+                if len(self._seed) == 14:
+                    self._g = sum(x[0] for x in self._seed) / 14.0
+                    self._l = sum(x[1] for x in self._seed) / 14.0
+            else:
+                self._g = (self._g * 13.0 + g) / 14.0
+                self._l = (self._l * 13.0 + l) / 14.0
+            if self._g is None:
+                self.rsi_hist.append(None)
+            elif self._l <= 0:
+                self.rsi_hist.append(100.0)
+            else:
+                self.rsi_hist.append(100.0 - 100.0 / (1.0 + self._g / self._l))
+            tr = max(bar["high"] - bar["low"],
+                     abs(bar["high"] - self._prev_close),
+                     abs(bar["low"] - self._prev_close))
+            self.trs.append(tr)
+            if len(self.trs) == 14:
+                self._atr = sum(self.trs) / 14.0
+            elif len(self.trs) > 14:
+                self._atr = (self._atr * 13.0 + tr) / 14.0
+        self._prev_close = c
+        self.vols.append(float(bar.get("volume", 0.0)))
+
+    def rsi(self) -> float | None:
+        return self.rsi_hist[-1] if self.rsi_hist else None
+
+    def vol_sma(self) -> float | None:
+        return statistics.fmean(self.vols[-20:]) if len(self.vols) >= 20 else None
+
+    def atr(self) -> float | None:
+        return self._atr if len(self.trs) >= 14 else None
+
+    def ema50_flat(self, lag: int) -> bool:
+        return (len(self.e50_hist) > lag
+                and self.e50_hist[-1] <= self.e50_hist[-1 - lag])
+
+
+def _daily_arrays(d1: list[dict], sp: ShortSpec) -> dict[str, list]:
+    """Per-day context, oldest first, aligned with ``d1``: EMA200, the
+    rolling support low S, its touch count, the 26-week low SW and the
+    Wilder ATR14 of the daily bars."""
+    ema200: list[float | None] = []
+    roll10: list[float | None] = []
+    touches: list[int | None] = []
+    sw: list[float | None] = []
+    atr14: list[float | None] = []
+    lows = [b["low"] for b in d1]
+    e: float | None = None
+    k = 2.0 / 201.0
+    trs: list[float] = []
+    a: float | None = None
+    for i, b in enumerate(d1):
+        c = b["close"]
+        e = float(c) if e is None else c * k + e * (1 - k)
+        ema200.append(e)
+        if i >= sp.support_days - 1:
+            s = min(lows[i - sp.support_days + 1: i + 1])
+            roll10.append(s)
+            if i >= sp.touch_days - 1:
+                touches.append(sum(
+                    1 for j in range(i - sp.touch_days + 1, i + 1)
+                    if lows[j] <= s * (1 + sp.touch_tol)))
+            else:
+                touches.append(None)
+        else:
+            roll10.append(None)
+            touches.append(None)
+        sw.append(min(lows[i - sp.weekly_days + 1: i + 1])
+                  if i >= sp.weekly_days - 1 else None)
+        if i:
+            prev = d1[i - 1]["close"]
+            tr = max(b["high"] - b["low"], abs(b["high"] - prev),
+                     abs(b["low"] - prev))
+            trs.append(tr)
+            if len(trs) == 14:
+                a = sum(trs) / 14.0
+            elif len(trs) > 14:
+                a = (a * 13.0 + tr) / 14.0
+        atr14.append(a)
+    return {"ema200": ema200, "roll10": roll10, "touches": touches,
+            "sw": sw, "atr14": atr14}
+
+
+def _be_frac(nights: int, sp: ShortSpec) -> float:
+    """Sliding breakeven stop (fraction over entry) by cumulative nights:
+    +1.5 % for nights 1-5, then +1.6/1.7/1.8 % on nights 6/7/8."""
+    if nights >= sp.max_nights:
+        return sp.be_fracs[3]
+    if nights == 7:
+        return sp.be_fracs[2]
+    if nights == 6:
+        return sp.be_fracs[1]
+    return sp.be_fracs[0]
+
+
+def _nav_factor(pos: dict, price: float) -> float:
+    """BTC1S NAV factor at ``price``: -1x daily replication since the
+    00:00 UTC reset (pos['F'] holds the chain up to the reset,
+    pos['p_ds'] the day-start underlying price)."""
+    f = pos["F"] * (2.0 - price / pos["p_ds"])
+    return f if f > 0 else 0.0
+
+
+def _day_start_price(h4: list[dict], i: int) -> float:
+    """The current day's start price for the BTC1S NAV chain: the close of
+    the most recent bar that closed at 00:00 UTC. The entry bar itself
+    when it closes at midnight (the position then lives in the fresh
+    day and skips tonight's fee: the "enter just after 23:05 CET"
+    economics of the spec)."""
+    b = h4[i]
+    if b["ts"] % SHORT_DAY == 72000:
+        return b["close"]
+    j = i - 1
+    while j >= 0 and h4[j]["ts"] % SHORT_DAY != 72000:
+        j -= 1
+    return h4[j]["close"] if j >= 0 else b["open"]
+
+
+def _short_enter(b: dict, i: int, mode: str, s: float, v_ratio: float,
+                 rsi: float, ind: ShortH4, daily: dict, d_ptr: int,
+                 cash: float, sp: ShortSpec, p_ds: float,
+                 struct_stop: float | None = None,
+                 wick_frac: float | None = None) -> dict:
+    """Build the BTC1S position opened at the close of bar ``i`` (0 %
+    entry fee). Sizing: 2 % of capital vs the 5.3 % worst-case net loss,
+    capped at 50 EUR (the API key's daily buy limit). ``p_ds`` = the
+    current day's start price (see _day_start_price)."""
+    notional = min(sp.risk_frac * cash / sp.worst_loss_frac,
+                   sp.notional_cap, cash)
+    e_price = float(b["close"])
+    atr4 = ind.atr() or 0.0
+    cat_frac = min(max(sp.cat_min, sp.cat_atr_mult * atr4 / e_price)
+                   if e_price > 0 else sp.cat_min, sp.cat_max)
+    atr1d = daily["atr14"][d_ptr] or 0.0
+    sw = daily["sw"][d_ptr]
+    lo = e_price * (1 - sp.tp2_bounds[1])
+    hi = e_price * (1 - sp.tp2_bounds[0])
+    if sw is not None and lo <= sw * sp.tp2_anchor_prem <= hi:
+        tp2 = min(max(sw * sp.tp2_anchor_prem, lo), hi)
+    else:
+        tp2 = min(max(e_price - sp.tp2_atr_mult * atr1d, lo), hi)
+    # BTC1S NAV chain: the -1x daily replication resets at 00:00 UTC.
+    # p_ds = the current day's start price = the close of the last bar
+    # that closed at midnight (the entry bar itself when it closes at
+    # 00:00 UTC: entering then skips tonight's fee, exactly the "enter
+    # just after 23:05 CET" economics of the spec). The buy spends the
+    # notional (0 % entry fee on BTC1S).
+    return {
+        "mode": mode, "S": s, "E": e_price,
+        "entry_ts": b["ts"], "entry_i": i,
+        "vol_ratio": v_ratio, "rsi_entry": rsi, "wick_frac": wick_frac,
+        "notional": notional, "cash_before": cash,
+        "cash_after": cash - notional,
+        "cat": e_price * (1 + cat_frac),
+        "tp1": e_price * (1 - sp.tp1_frac), "tp2": tp2,
+        "struct_stop": struct_stop if struct_stop is not None
+        else s * (1 + sp.struct_prem),
+        "leg1_open": True, "leg2_open": True, "leg1": None, "leg2": None,
+        "nights": 0, "nights_tp1": None, "be_floor": 0.0, "ext_taken": False,
+        "p_ds": p_ds,
+        "F": 1.0 / (2.0 - e_price / p_ds) if p_ds else 1.0,
+    }
+
+
+def _short_exit(pos: dict, b: dict, price: float | None, reason: str,
+                sp: ShortSpec, legs: tuple[str, ...]) -> None:
+    """Close the given legs at ``price`` (underlying BTC/EUR level; 1 %
+    exit fee per leg). ``price`` None = the -50 % NAV forced close."""
+    share_f = 0.5 if price is None else _nav_factor(pos, price)
+    share_f = max(share_f, 0.0)
+    for leg in legs:
+        if not pos[f"{leg}_open"]:
+            continue
+        proceeds = pos["notional"] * 0.5 * share_f * (1 - sp.fee_out)
+        pos[f"{leg}_open"] = False
+        pos["cash_after"] += proceeds
+        pos[leg] = {"ts": b["ts"],
+                    "price": round(price, 2) if price is not None else None,
+                    "reason": reason,
+                    "proceeds_eur": round(proceeds, 2)}
+
+
+def _short_finalize(trades: list, pos: dict, b: dict, i: int) -> None:
+    """Record the completed two-leg trade once both legs are closed."""
+    cash = pos["cash_after"]
+    pnl = cash - pos["cash_before"]
+    trades.append({
+        "entry_ts": pos["entry_ts"], "exit_ts": b["ts"],
+        "entry": round(pos["E"], 2), "mode": pos["mode"],
+        "S": round(pos["S"], 2),
+        "vol_ratio": round(pos["vol_ratio"], 3),
+        "rsi_entry": round(pos["rsi_entry"], 1),
+        "wick_frac": pos["wick_frac"],
+        "cat": round(pos["cat"], 2),
+        "tp1": round(pos["tp1"], 2), "tp2": round(pos["tp2"], 2),
+        "nights": pos["nights"], "bars_held": i - pos["entry_i"],
+        "notional_eur": round(pos["notional"], 2),
+        "legs": {"leg1": pos["leg1"], "leg2": pos["leg2"]},
+        "pnl_eur": round(pnl, 2),
+        "pct_on_notional": round(pnl / pos["notional"] * 100, 3),
+    })
+
+
+def simulate_short_breakdown(h4: list[dict], d1: list[dict], cfg,
+                             spec: ShortSpec | None = None) -> dict[str, Any]:
+    """One pass of the pre-registered Trend-Filtered Breakdown study.
+
+    ``h4``: closed H4 bars with OHLCV (Fusion venue candles or the Yahoo
+    1h aggregation), oldest first. ``d1``: closed daily bars. The engine
+    is pure; every level is an underlying BTC/EUR price, the P/L runs
+    through the BTC1S -1x daily-replication NAV with its exact costs.
+    """
+    sp = spec or ShortSpec()
+    daily = _daily_arrays(d1, sp)
+    ind = ShortH4()
+    cash = cfg.max_notional_eur
+    peak = cash
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    pending: dict[str, Any] | None = None
+    d_ptr = -1
+    last_entry_day: str | None = None
+    diag = {"regime_bars": 0, "breakdown_bars": 0, "touch_rejects": 0,
+            "potential_rejects": 0, "rsi_rejects": 0, "vol_floor_rejects": 0,
+            "retest_expired": 0, "retest_cancelled": 0, "retest_triggers": 0,
+            "retest_wick_below_40pct": 0, "climax_expired": 0,
+            "climax_cancelled": 0, "climax_triggers": 0,
+            "rearmed_breakdowns": 0, "regime_cancels": 0,
+            "one_per_day_skips": 0}
+    eq_points: list[tuple[int, float]] = []
+    first_trade_i: int | None = None
+
+    def regime_ok() -> bool:
+        if d_ptr + 1 < SHORT_DAILY_WARMUP:
+            return False
+        return (d1[d_ptr]["close"] < daily["ema200"][d_ptr]
+                and ind.ema50_flat(sp.ema50_lag))
+
+    def open_share(p: dict) -> float:
+        return (0.5 if p["leg1_open"] else 0.0) + \
+               (0.5 if p["leg2_open"] else 0.0)
+
+    for i, b in enumerate(h4):
+        # mark-to-market of the previous midnight close (state now final)
+        if i and h4[i - 1]["ts"] % SHORT_DAY == 72000:
+            prev = h4[i - 1]
+            eqv = cash
+            if pos is not None:
+                eqv = pos["cash_after"] + pos["notional"] * open_share(pos) \
+                    * _nav_factor(pos, prev["close"])
+            peak = max(peak, eqv)
+            max_dd = max(max_dd, (peak - eqv) / peak if peak else 0.0)
+            eq_points.append((prev["ts"], eqv))
+
+        tc = b["ts"] + SHORT_H4
+        ind.update(b)
+        while d_ptr + 1 < len(d1) and d1[d_ptr + 1]["ts"] + SHORT_DAY <= tc:
+            d_ptr += 1
+
+        # ---- in position: manage the two legs -----------------------
+        if pos is not None:
+            e_price = pos["E"]
+            # 1. catastrophe wick stop: the whole position at the stop
+            #    level (worst NAV point of the bar = the underlying high)
+            if b["high"] >= pos["cat"]:
+                _short_exit(pos, b, pos["cat"], "catastrophe", sp,
+                            ("leg1", "leg2"))
+            # 1b. forced close at -50 % NAV (unreachable with a 4 %
+            #     catastrophe stop; kept for completeness)
+            elif _nav_factor(pos, b["high"]) <= 0.5:
+                _short_exit(pos, b, None, "nav_forced", sp, ("leg1", "leg2"))
+            # 2. TP wicks. TP1 first: -5 % sells 50 % of the position.
+            elif pos["leg1_open"] and b["low"] <= pos["tp1"]:
+                _short_exit(pos, b, pos["tp1"], "tp1", sp, ("leg1",))
+                pos["nights_tp1"] = pos["nights"]
+                if pos["nights"] >= 6:
+                    pos["be_floor"] = sp.be_fracs[3]
+            # leg 2: -12 % extension (the -10 % level breaks with volume
+            # and a non-extreme RSI -> the target moves BEFORE any TP2
+            # exit on that bar), then the TP2 exit itself.
+            if (pos["leg2_open"] and not pos["leg1_open"]
+                    and not pos["ext_taken"]
+                    and b["low"] <= e_price * (1 - sp.tp2_bounds[1])):
+                vs = ind.vol_sma()
+                if (vs and b.get("volume", 0.0) > sp.tp2_ext_vol * vs
+                        and (ind.rsi() or 0.0) > sp.tp2_ext_rsi_min):
+                    pos["ext_taken"] = True
+                    pos["tp2"] = e_price * (1 - sp.tp2_ext_frac)
+            if pos["leg2_open"] and not pos["leg1_open"] \
+                    and b["low"] <= pos["tp2"]:
+                _short_exit(pos, b, pos["tp2"],
+                            "tp2_ext" if pos["ext_taken"] else "tp2",
+                            sp, ("leg2",))
+            # 3. night accrual at the 00:00 UTC reset bar
+            if (pos["leg1_open"] or pos["leg2_open"]) \
+                    and b["ts"] % SHORT_DAY == 72000:
+                pos["F"] *= (2.0 - b["close"] / pos["p_ds"])
+                pos["F"] *= (1 - sp.fee_night)
+                pos["nights"] += 1
+                pos["p_ds"] = b["close"]
+                if pos["nights"] >= sp.max_nights:
+                    _short_exit(pos, b, b["close"], "time", sp,
+                                ("leg1", "leg2"))
+            # 4. close-based exits, in priority order: bullish RSI
+            #    divergence, sliding breakeven, structural invalidation
+            if pos["leg2_open"] and not pos["leg1_open"]:
+                if i >= sp.div_window:
+                    prev_idx = min(range(i - sp.div_window, i),
+                                   key=lambda j: h4[j]["close"])
+                    if (b["close"] <= e_price * (1 - sp.div_after_frac)
+                            and b["close"] < min(x["close"]
+                                                 for x in h4[i - sp.div_window:i])
+                            and ind.rsi() is not None
+                            and ind.rsi_hist[prev_idx] is not None
+                            and ind.rsi() > ind.rsi_hist[prev_idx]):
+                        _short_exit(pos, b, b["close"], "divergence", sp,
+                                    ("leg2",))
+                if pos["leg2_open"] and b["close"] > e_price * (
+                        1 + max(_be_frac(pos["nights"], sp), pos["be_floor"])):
+                    _short_exit(pos, b, b["close"], "breakeven", sp, ("leg2",))
+            if pos["leg1_open"] and b["close"] > pos["struct_stop"]:
+                _short_exit(pos, b, b["close"], "structure", sp,
+                            ("leg1", "leg2"))
+
+            if not pos["leg1_open"] and not pos["leg2_open"]:
+                cash = pos["cash_after"]
+                _short_finalize(trades, pos, b, i)
+                pos = None
+            continue
+
+        # ---- idle or pending: regime gate --------------------------
+        if not regime_ok():
+            if pending is not None:
+                pending = None
+                diag["regime_cancels"] += 1
+            continue
+        if pos is None:
+            diag["regime_bars"] += 1
+        s = daily["roll10"][d_ptr]
+        touches = daily["touches"][d_ptr]
+        sw = daily["sw"][d_ptr]
+        if s is None or touches is None or sw is None or i < SHORT_H4_WARMUP:
+            continue
+        vs = ind.vol_sma()
+        rsi = ind.rsi()
+        # a fresh qualifying breakdown bar (re)arms the entry state
+        base_ok = (b["close"] <= s * (1 - sp.breakdown_pen)
+                   and ind.e50 is not None and b["close"] < ind.e50)
+        if base_ok and (rsi is None or not sp.rsi_lo <= rsi <= sp.rsi_hi):
+            diag["rsi_rejects"] += 1
+            base_ok = False
+        if base_ok and touches < 2:
+            diag["touch_rejects"] += 1
+            base_ok = False
+        if base_ok and not ((sw >= s * 0.999)
+                            or ((s - sw) / s >= sp.min_potential)):
+            diag["potential_rejects"] += 1
+            base_ok = False
+        if base_ok and (vs is None or vs <= 0
+                        or b.get("volume", 0.0) < sp.vol_floor * vs):
+            diag["vol_floor_rejects"] += 1
+            base_ok = False
+
+        if base_ok:
+            if pending is not None:
+                diag["rearmed_breakdowns"] += 1
+            diag["breakdown_bars"] += 1
+            v_ratio = b.get("volume", 0.0) / vs
+            if sp.vol_imm_lo <= v_ratio <= sp.vol_imm_hi:
+                pending = None
+                if _day_id(b["ts"]) == last_entry_day:
+                    diag["one_per_day_skips"] += 1
+                    continue
+                pos = _short_enter(b, i, "immediate", s, v_ratio, rsi,
+                                   ind, daily, d_ptr, cash, sp,
+                                   _day_start_price(h4, i))
+                last_entry_day = _day_id(b["ts"])
+                if first_trade_i is None:
+                    first_trade_i = i
+            elif v_ratio < sp.vol_imm_lo:
+                pending = {"kind": "retest", "bd_i": i, "S": s,
+                           "v_ratio": v_ratio, "rsi_bd": rsi}
+            else:
+                pending = {"kind": "climax", "bd_i": i, "S": s,
+                           "v_ratio": v_ratio, "rsi_bd": rsi,
+                           "clim_low": b["low"], "clim_high": b["high"],
+                           "pull_high": b["high"]}
+            continue
+
+        if pending is None:
+            continue
+        # ---- pending retest / climax windows -----------------------
+        age = i - pending["bd_i"]
+        s_p = pending["S"]
+        if pending["kind"] == "retest":
+            if age > sp.retest_window:
+                pending = None
+                diag["retest_expired"] += 1
+            elif b["close"] > s_p * (1 + sp.struct_prem):
+                pending = None
+                diag["retest_cancelled"] += 1
+            elif (s_p * sp.retest_band[0] <= b["high"] <= s_p * sp.retest_band[1]
+                    and b["close"] < s_p and rsi is not None
+                    and rsi <= sp.retest_rsi_max):
+                rng = (b["high"] - b["low"]) or 1e-12
+                wick = (b["high"] - max(b["open"], b["close"])) / rng
+                if wick < 0.4:
+                    diag["retest_wick_below_40pct"] += 1
+                diag["retest_triggers"] += 1
+                if _day_id(b["ts"]) == last_entry_day:
+                    diag["one_per_day_skips"] += 1
+                else:
+                    pos = _short_enter(b, i, "retest", s_p,
+                                       pending["v_ratio"], rsi, ind,
+                                       daily, d_ptr, cash, sp,
+                                       _day_start_price(h4, i),
+                                       wick_frac=round(wick, 3))
+                    last_entry_day = _day_id(b["ts"])
+                    if first_trade_i is None:
+                        first_trade_i = i
+                pending = None
+        else:  # climax
+            if b["high"] > pending["clim_high"]:
+                pending = None
+                diag["climax_cancelled"] += 1
+            elif age > sp.pullback_window:
+                pending = None
+                diag["climax_expired"] += 1
+            else:
+                amp = pending["clim_high"] - pending["clim_low"]
+                zone_low = pending["clim_low"] + sp.fib_lo * amp
+                if ind.e20 is not None:
+                    zone_low = min(zone_low, ind.e20)
+                pending["pull_high"] = max(pending["pull_high"], b["high"])
+                if (age >= sp.pullback_min_lag
+                        and b["high"] >= zone_low
+                        and b["close"] < b["open"]
+                        and vs is not None and b.get("volume", 0.0) < vs
+                        and rsi is not None
+                        and sp.pullback_rsi_lo <= rsi <= sp.pullback_rsi_hi):
+                    diag["climax_triggers"] += 1
+                    if _day_id(b["ts"]) == last_entry_day:
+                        diag["one_per_day_skips"] += 1
+                    else:
+                        pos = _short_enter(
+                            b, i, "climax", s_p, pending["v_ratio"], rsi,
+                            ind, daily, d_ptr, cash, sp,
+                            _day_start_price(h4, i),
+                            struct_stop=min(
+                                pending["pull_high"] * (1 + sp.struct_prem),
+                                b["close"] * (1 + sp.climax_stop_cap)))
+                        last_entry_day = _day_id(b["ts"])
+                        if first_trade_i is None:
+                            first_trade_i = i
+                    pending = None
+
+    # a position still open at the end of data is closed at the last
+    # close (marked as such: it is a simulation artifact, not a signal)
+    if pos is not None and (pos["leg1_open"] or pos["leg2_open"]):
+        legs = tuple(leg for leg in ("leg1", "leg2") if pos[f"{leg}_open"])
+        _short_exit(pos, h4[-1], h4[-1]["close"], "end_of_data", sp, legs)
+        cash = pos["cash_after"]
+        _short_finalize(trades, pos, h4[-1], len(h4) - 1)
+        pos = None
+
+    # ---- report ----------------------------------------------------
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    by_mode: dict[str, dict[str, Any]] = {}
+    for m in ("immediate", "retest", "climax"):
+        sub = [t for t in trades if t["mode"] == m]
+        by_mode[m] = {
+            "trades": len(sub),
+            "wins": sum(1 for t in sub if t["pnl_eur"] > 0),
+            "pnl_eur": round(sum(t["pnl_eur"] for t in sub), 2),
+        }
+    yearly: dict[str, list[float]] = {}
+    for ts, v in eq_points:
+        yr = str(datetime.fromtimestamp(ts, timezone.utc).year)
+        if yr not in yearly:
+            yearly[yr] = [v, v]
+        yearly[yr][1] = v
+    exits: dict[str, int] = {}
+    for t in trades:
+        for leg in (t["legs"]["leg1"], t["legs"]["leg2"]):
+            if leg:
+                exits[leg["reason"]] = exits.get(leg["reason"], 0) + 1
+    return {
+        "budget_eur": cfg.max_notional_eur,
+        "h4_bars": len(h4), "daily_bars": len(d1),
+        "trading_start_utc": (
+            datetime.fromtimestamp(
+                h4[first_trade_i]["ts"], timezone.utc).isoformat()
+            if first_trade_i is not None else None),
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "total_pnl_eur": round(cash - cfg.max_notional_eur, 2),
+        "return_pct": round((cash / cfg.max_notional_eur - 1) * 100, 2),
+        "max_dd_pct": round(max_dd * 100, 2),
+        "avg_nights": round(statistics.fmean(
+            [t["nights"] for t in trades]), 1) if trades else None,
+        "avg_pnl_eur": round(statistics.fmean(
+            [t["pnl_eur"] for t in trades]), 2) if trades else None,
+        "exits": exits,
+        "modes": by_mode,
+        "yearly_mtm_pct": {k: round((v[1] / v[0] - 1) * 100, 1)
+                           for k, v in sorted(yearly.items())},
+        "diagnostics": diag,
+        "trade_log": trades,
+    }
+
+
 async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     async with httpx.AsyncClient(timeout=60) as http:
@@ -414,13 +1080,62 @@ async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     q = result["indicators"]["quote"][0]
     now_epoch = datetime.now(timezone.utc).timestamp()
     step = {"1h": 3600, "30m": 1800, "15m": 900, "1d": 86400}[interval]
+    vols = q.get("volume") or []
+    if not vols:
+        vols = [0] * len(ts)
     h1 = [
-        {"ts": t, "open": float(o), "high": float(h), "low": float(l), "close": float(c)}
-        for t, o, h, l, c in zip(ts, q["open"], q["high"], q["low"], q["close"])
+        {"ts": t, "open": float(o), "high": float(h), "low": float(l),
+         "close": float(c), "volume": float(v or 0)}
+        for t, o, h, l, c, v in zip(ts, q["open"], q["high"], q["low"],
+                                   q["close"], vols)
         if None not in (o, h, l, c) and t + step <= now_epoch
     ]
     h1.sort(key=lambda c: c["ts"])
     return h1
+
+
+def _to_h4v(h1: list[dict]) -> list[dict]:
+    """Aggregate closed 1h candles (oldest first) into complete H4 buckets
+    with OHLCV (volume summed). Same convention as strategy.to_h4."""
+    buckets: dict[int, dict] = {}
+    for c in h1:
+        start = (c["ts"] // SHORT_H4) * SHORT_H4
+        b = buckets.get(start)
+        if b is None:
+            b = {"ts": start, "open": c["open"], "high": c["high"],
+                 "low": c["low"], "close": c["close"], "n": 1,
+                 "volume": c.get("volume", 0.0)}
+            buckets[start] = b
+        else:
+            b["high"] = max(b["high"], c["high"])
+            b["low"] = min(b["low"], c["low"])
+            b["close"] = c["close"]
+            b["volume"] = b["volume"] + c.get("volume", 0.0)
+            b["n"] += 1
+    out = []
+    for start in sorted(buckets):
+        b = buckets[start]
+        if b["n"] == 4:
+            out.append({"ts": b["ts"], "open": b["open"], "high": b["high"],
+                        "low": b["low"], "close": b["close"],
+                        "volume": b["volume"]})
+    return out
+
+
+async def fetch_h4_ohlcv(cfg) -> tuple[list[dict], str]:
+    """Closed H4 OHLCV bars, oldest first: Fusion venue candles when the
+    key is bound, else the Yahoo 1h aggregation (2 y limit)."""
+    key = fusion_lib.fusion_api_key()
+    if key:
+        try:
+            bars = await fusion_lib.fetch_candles(
+                cfg.fusion_pair, "4h", 4200, key, max_pages=8)
+            if len(bars) >= 220:
+                return bars, "fusion"
+        except (httpx.HTTPError, RuntimeError):
+            pass
+    h1 = await fetch_h1(cfg.yahoo_symbol, "1h", "2y")
+    return _to_h4v(h1), "yahoo"
 
 
 @workflows.activity(start_to_close_timeout=TIMEOUT)
@@ -487,15 +1202,32 @@ async def run_backtest(config: SessionConfig | None = None,
     # closes, EMA200 and regime flag on the common window, so switching the
     # live daily source to Fusion is validated on measured data first.
     fusion_parity = None
+    fbars: list[dict] | None = None
     fusion_key = fusion_lib.fusion_api_key()
     if fusion_key:
         try:
             fbars = await fusion_lib.fetch_daily(
-                cfg.fusion_pair, min_bars=250, api_key=fusion_key)
+                cfg.fusion_pair, min_bars=400, api_key=fusion_key)
             fusion_parity = (daily_parity(d1, fbars) if len(d1) >= 400
                              else {"error": "yahoo daily series too short"})
         except (httpx.HTTPError, RuntimeError) as exc:
             fusion_parity = {"error": str(exc)[:160]}
+    # Short-breakdown study (BTC1S, pre-registered spec): venue H4 OHLCV
+    # (Fusion primary, Yahoo 1h aggregation fallback) + daily context from
+    # the same source as the live regime decision when available.
+    short: dict[str, Any] | None = None
+    try:
+        h4v, h4_src = await fetch_h4_ohlcv(cfg)
+        d1s = fbars if (fbars is not None and len(fbars) >= 400) else d1
+        if len(h4v) >= 220 and len(d1s) >= 400:
+            short = simulate_short_breakdown(h4v, d1s, cfg)
+            short["h4_source"] = h4_src
+            short["daily_source"] = "fusion" if d1s is fbars else "yahoo"
+        else:
+            short = {"error": f"insufficient history: h4={len(h4v)} "
+                              f"daily={len(d1s)}"}
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        short = {"error": str(exc)[:160]}
     return {
         "bars": len(h4),
         "window_utc": [
@@ -513,4 +1245,5 @@ async def run_backtest(config: SessionConfig | None = None,
         "variants": variants,
         "daily": daily,
         "fusion_parity": fusion_parity,
+        "short_breakdown": short,
     }

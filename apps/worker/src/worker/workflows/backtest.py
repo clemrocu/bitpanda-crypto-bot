@@ -4,6 +4,8 @@ Read-only diagnostic for strategy review (the sandbox cannot reach Yahoo; the
 worker can): fetches the configured range once, then simulates the exact
 btc-poll decision loop bar by bar, plus exit variants (TP 2R/3R/4R, EMA20
 trail, pessimistic costs). The live schedule never calls this workflow.
+The short_breakdown section is the pre-registered BTC1S study; it is
+rendered as-is and never tuned here.
 """
 
 from typing import Any
@@ -29,6 +31,7 @@ class BacktestResult(BaseModel):
     variants: list[dict[str, Any]] | None = None
     daily: list[dict[str, Any]] | None = None
     fusion_parity: dict[str, Any] | None = None
+    short_breakdown: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -55,4 +58,5 @@ class Backtest:
             fee_side_base_pct=out["fee_side_base_pct"],
             variants=out["variants"],
             daily=out["daily"], fusion_parity=out.get("fusion_parity"),
+            short_breakdown=out.get("short_breakdown"),
         )

@@ -592,7 +592,7 @@ def daily_stats(h1: list[dict]) -> dict[str, Any]:
         d0 = (b["ts"] // DAY_SECONDS) * DAY_SECONDS
         day_close[d0] = b["close"]
     keys = sorted(day_close)
-    moves = [(day_close[k] / day_close[keys[i - 1]] - 1) * 100
+    moves = [(day_close[keys[i]] / day_close[keys[i - 1]] - 1) * 100
              for i in range(1, len(keys))]
     big = sum(1 for m in moves if abs(m) >= 1.0)
     return {

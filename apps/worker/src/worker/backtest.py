@@ -449,7 +449,8 @@ def simulate(bars: list[dict], cfg, *, fee_side: float,
 # midnight: no nightly financing fee, 0 % entry + 1 % exit friction)
 # ------------------------------------------------------------------
 INTRADAY_MODES = ("base2L", "base1S", "trend2L", "trend1S", "trendboth",
-                  "orb2L", "orb1S", "orbboth", "marg2x")
+                  "orb2L", "orb1S", "orbboth", "marg2x",
+                  "oracle1S", "oracle1S_fall")
 
 
 def _h4_regime(h4: list[dict], ind: Indicators, p4: list, ts_day_start: int,
@@ -490,6 +491,16 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
       marg2x         2x MARGIN (real leveraged spot, not a token) long every
                       day hour 0 -> hour 22: 0 % opening, funding 0.03 %/4 h
                       of the borrowed part, 0.3 % closing fee
+      oracle1S       PERFECT-FORESIGHT same-day short (advisory CEILING,
+                      not a tradeable rule): buy the 1S token at the day's
+                      best hourly close BEFORE its deepest intra-day drop
+                      and sell at the bottom of that drop, flat before
+                      midnight; skips monotonic up days (no shortable
+                      sequence). No real signal can do better intra-day.
+      oracle1S_fall   same, plus hindsight DAY selection: only days that
+                      actually close below their first hourly close (the
+                      bot would also need to know in advance which days
+                      fall)
 
     Token P/L: exact daily-rebalance NAV relative to the previous day close
     (see module docstring); exit pays ``exit_fee``; the 50 % margin close is
@@ -542,12 +553,40 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
             k_dir = 2.0 if up else (-1.0 if dn else None)
         elif mode == "marg2x":
             k_dir = 2.0
+        elif mode in ("oracle1S", "oracle1S_fall"):
+            k_dir = None          # handled by the oracle branch below
         else:  # opening-range breakout modes
             k_dir = None
         entry = exit_price = stop = None
         entry_hour = exit_hour = None
         reason = None
-        if k_dir is not None:
+        if mode in ("oracle1S", "oracle1S_fall"):
+            # Perfect-foresight same-day short of the clarified client
+            # strategy: buy BTC1S before the fall (the highest hourly
+            # close preceding the day's deepest drop) and sell it before
+            # the rebound (the lowest close of that drop). Parameter-free
+            # by construction; bounds EVERY realizable same-day rule.
+            hs = sorted(hours)
+            seq = [hours[h]["close"] for h in hs]
+            best = None          # (drop, entry idx, exit idx)
+            top, top_i = seq[0], 0
+            for j in range(1, len(seq)):
+                if seq[j] > top:
+                    top, top_i = seq[j], j
+                drop = top - seq[j]
+                if drop > 0 and (best is None or drop > best[0]):
+                    best = (drop, top_i, j)
+            if mode == "oracle1S_fall" and seq[-1] >= seq[0]:
+                best = None     # hindsight: this day does not fall
+            if best is None:
+                dc_prev = day_bars[-1]["close"]
+                continue
+            _, bi, bj = best
+            entry, exit_price = seq[bi], seq[bj]
+            entry_hour, exit_hour = hs[bi], hs[bj]
+            k_eff = -1.0
+            reason = "oracle"
+        elif k_dir is not None:
             entry = hours[0]["close"]
             entry_hour = 0
             exit_price = hours[22]["close"]
@@ -657,7 +696,7 @@ def simulate_intraday(h1: list[dict], cfg, *, mode: str,
         if trades else None,
         "mco": mco, "skipped_days": skipped_days,
         "exits": {r: sum(1 for t in trades if t["reason"] == r)
-                  for r in ("stop", "eod")},
+                  for r in ("stop", "eod", "oracle")},
     }
 
 
@@ -1202,6 +1241,9 @@ async def run_backtest(config: SessionConfig | None = None,
     # flat before UTC midnight (no financing fee), capped 50 EUR/day.
     intraday = [simulate_intraday(h1, cfg, mode=m) for m in INTRADAY_MODES]
     intraday.append(simulate_intraday(h1, cfg, mode="orbboth", exit_fee=0.015))
+    # Friction share of the oracle ceiling: what the 1 % exit commission
+    # alone removes from the perfect-foresight same-day short.
+    intraday.append(simulate_intraday(h1, cfg, mode="oracle1S", exit_fee=0.0))
     # Daily-timeframe regime strategies on the longest Yahoo history: the
     # 1h/2y window holds a single bear regime, the daily window spans
     # several bull/bear cycles. All long-only spot (the only vehicle the

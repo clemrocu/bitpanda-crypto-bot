@@ -28,6 +28,11 @@ hand-checks the token NAV model on fully controlled synthetic scenarios:
  16. crash_ongoing state machine: entry/exit/re-entry.
  17. crash_anticip_15/20_1s: the EARLIER triggers see smaller falls the
      -25 % states stay silent on.
+ 18. Intraday oracle1S: perfect-foresight same-day short takes the best
+     hourly peak-to-trough drop, stays flat on monotonic up days, and
+     the 1 % exit fee share is isolated (fee-free run).
+ 19. Intraday oracle1S_fall: hindsight day selection trades only days
+     that close below their first hourly close.
 Exit 0 + "N/N PASS" when every check holds.
 """
 
@@ -433,6 +438,63 @@ def check_intraday_marg2x():
     return "intraday marg2x: funding prorated per hour + closing fee"
 
 
+def check_intraday_oracle():
+    day1 = _day_h1(0, [100.0] * 24)                 # flat: DC for day 2
+    # day 2: falls 103 (hour 2) -> 94 (hour 5), the day's deepest drop
+    closes2 = [101.0, 102.0, 103.0, 100.0, 95.0, 94.0, 96.0, 98.0] \
+        + [99.0] * 16
+    assert len(closes2) == 24
+    day2 = _day_h1(DAY, closes2)
+    # day 3: strictly rising all day: no shortable sequence, the
+    # perfect-foresight short stays flat
+    day3 = _day_h1(2 * DAY, [100.0 + h for h in range(24)])
+    h1 = day1 + day2 + day3
+    res = backtest.simulate_intraday(h1, config, mode="oracle1S")
+    assert res["trades"] == 1, res
+    assert res["exits"]["oracle"] == 1, res
+    # best drop 103 -> 94 with DC = 100: nav0 = 0.97, nx = 1.06
+    nav0 = 1 - (103.0 / 100.0 - 1)
+    nx = 1 - (94.0 / 100.0 - 1)
+    pnl = 50 * ((nx / nav0) * 0.99 - 1)
+    assert abs(res["total_pnl_eur"] - pnl) < 0.02, (res["total_pnl_eur"], pnl)
+    # fee-free sensitivity: the same perfect trade without the 1 % exit
+    res0 = backtest.simulate_intraday(h1, config, mode="oracle1S",
+                                      exit_fee=0.0)
+    pnl0 = 50 * (nx / nav0 - 1)
+    assert abs(res0["total_pnl_eur"] - pnl0) < 0.02, (res0, pnl0)
+    return ("intraday oracle1S: best peak-to-trough drop, flat on up days, "
+            "fee share isolated")
+
+
+def check_intraday_oracle_fall():
+    day1 = _day_h1(0, [100.0] * 24)
+    # day 2: dips 101 -> 90 but CLOSES UP (100 -> 102): tradeable by
+    # oracle1S, skipped by the hindsight fall-day selection
+    closes2 = [100.0, 101.0, 90.0, 91.0] + [99.0] * 18 + [102.0, 102.0]
+    assert len(closes2) == 24
+    day2 = _day_h1(DAY, closes2)
+    # day 3: a true fall day (first close 100, last close 95)
+    closes3 = [100.0, 98.0, 92.0, 96.0] + [95.0] * 20
+    assert len(closes3) == 24
+    day3 = _day_h1(2 * DAY, closes3)
+    h1 = day1 + day2 + day3
+    res_a = backtest.simulate_intraday(h1, config, mode="oracle1S")
+    res_f = backtest.simulate_intraday(h1, config, mode="oracle1S_fall")
+    assert res_a["trades"] == 2, res_a
+    assert res_f["trades"] == 1, res_f
+    # day 2 (oracle1S only): best drop 101 (hour 1) -> 90 (hour 2), DC=100
+    nav0 = 1 - (101.0 / 100.0 - 1)
+    nx = 1 - (90.0 / 100.0 - 1)
+    pnl2 = 50 * ((nx / nav0) * 0.99 - 1)
+    # day 3 (both): best drop 100 (hour 0) -> 92 (hour 2), DC=102
+    nav0b = 1 - (100.0 / 102.0 - 1)
+    nxb = 1 - (92.0 / 102.0 - 1)
+    pnl3 = 50 * ((nxb / nav0b) * 0.99 - 1)
+    assert abs(res_a["total_pnl_eur"] - (pnl2 + pnl3)) < 0.02, (res_a, pnl2 + pnl3)
+    assert abs(res_f["total_pnl_eur"] - pnl3) < 0.02, (res_f, pnl3)
+    return "intraday oracle1S_fall: hindsight day selection skips close-up days"
+
+
 # ------------------------------------------------------------------
 # daily-timeframe regime strategies (long-only spot)
 # ------------------------------------------------------------------
@@ -767,6 +829,8 @@ def main() -> int:
         check_margin_liquidation,
         check_margin_gap_stop,
         check_intraday_marg2x,
+        check_intraday_oracle,
+        check_intraday_oracle_fall,
         check_daily_sma200_filter,
         check_daily_cross50_200,
         check_daily_donchian,

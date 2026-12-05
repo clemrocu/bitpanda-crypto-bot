@@ -1069,6 +1069,357 @@ def simulate_short_breakdown(h4: list[dict], d1: list[dict], cfg,
     }
 
 
+# ---------------------------------------------------------------------------
+# Pre-registered variant v2 ("TFB-A/B"), locked 2026-12-05 from Clément's
+# TradingView Pine v5 script and tested AS-IS - no tuning after the fact:
+#   regime: last closed daily close < EMA200(1D) AND EMA50(4H) <= its
+#           value 1 bar earlier (1-bar slope, not the 3-bar lag of v1);
+#   S = lowest LOW (not close) of the last 10 closed days - no touch
+#           count, no -0.1 % penetration buffer, no under-EMA50 check;
+#   trigger: ta.crossunder semantics - close < S and close[1] > S[1];
+#   single immediate entry class: volume in [1.2; 3.0] x SMA20 and
+#           RSI14(4H) in [28; 45];
+#   free space: (close - lowest low of the last 45 closed days) / close
+#           >= 6 % (the script's 45-day window, NOT the 26-week SW);
+#   Mode A: single TP at clamp(8; 10; 0.95 x free space) % below entry,
+#           no TP1, structure stop active the whole trade;
+#   Mode B: TP1 -5 % sells 50 %, then a PROFIT-LOCK trailing stop at
+#           entry - (1.5 % + 0.1 % per night past night 5) and TP2 -9 %
+#           fixed; the structure stop is disabled after TP1;
+#   both: catastrophe wick stop max(3.5 %, 1.5 x ATR14 4H) capped 4 %,
+#           RSI pivot-low (3/3) bullish divergence exit once the latent
+#           gain >= 6 %, time stop 8 nights at the 00:00 UTC reset;
+#   sizing: 100 % of equity per trade (the script's "backtest pur").
+# Costs stay the audited real-world ones: 0 % entry, 1 % per exit leg,
+# 0.10 % per night, BTC1S -1x daily-replication NAV chain.
+
+@dataclass(frozen=True)
+class ShortSpecV2:
+    ema50_lag: int = 1
+    support_days: int = 10
+    major_days: int = 45
+    min_space: float = 0.06
+    rsi_lo: float = 28.0
+    rsi_hi: float = 45.0
+    vol_lo: float = 1.2
+    vol_hi: float = 3.0
+    struct_prem: float = 0.005
+    cat_min: float = 0.035
+    cat_atr_mult: float = 1.5
+    cat_max: float = 0.04
+    tp1_frac: float = 0.05
+    tp2_frac_b: float = 0.09
+    tp2_lo: float = 0.08
+    tp2_hi: float = 0.10
+    tp2_space_mult: float = 0.95
+    be_base: float = 0.015
+    be_night: float = 0.001
+    be_free_nights: int = 5
+    div_gain: float = 0.06
+    div_left: int = 3
+    div_right: int = 3
+    max_nights: int = 8
+    fee_out: float = 0.01
+    fee_night: float = 0.001
+
+
+def _daily_arrays_v2(d1: list[dict], sp: ShortSpecV2) -> dict[str, list]:
+    """Per-day context for the v2 variant, oldest first: EMA200 (same
+    formula as v1) and the rolling lowest LOW of the last 10 and 45
+    closed days (the Pine script's ta.lowest(low, n)[1])."""
+    ema200: list[float] = []
+    roll10: list[float | None] = []
+    roll45: list[float | None] = []
+    lows = [b["low"] for b in d1]
+    e: float | None = None
+    k = 2.0 / 201.0
+    for i, b in enumerate(d1):
+        c = b["close"]
+        e = float(c) if e is None else c * k + e * (1 - k)
+        ema200.append(e)
+        roll10.append(min(lows[i - sp.support_days + 1: i + 1])
+                      if i >= sp.support_days - 1 else None)
+        roll45.append(min(lows[i - sp.major_days + 1: i + 1])
+                      if i >= sp.major_days - 1 else None)
+    return {"ema200": ema200, "roll10": roll10, "roll45": roll45}
+
+
+def _v2_exit(pos: dict, b: dict, price: float, reason: str,
+             sp: ShortSpecV2, legs: tuple[str, ...]) -> None:
+    """Close the given legs at ``price`` (1 % exit fee per leg, NAV
+    factor chained at the underlying level)."""
+    f = max(_nav_factor(pos, price), 0.0)
+    for leg in legs:
+        if not pos[f"{leg}_open"]:
+            continue
+        proceeds = pos["notional"] * pos["leg_share"][leg] * f \
+            * (1 - sp.fee_out)
+        pos[f"{leg}_open"] = False
+        pos["cash_after"] += proceeds
+        pos[leg] = {"ts": b["ts"], "price": round(price, 2),
+                    "reason": reason, "proceeds_eur": round(proceeds, 2)}
+
+
+def _v2_finalize(trades: list, pos: dict, b: dict, i: int) -> None:
+    """Record the completed v2 trade once all legs are closed."""
+    pnl = pos["cash_after"] - pos["cash_before"]
+    trades.append({
+        "entry_ts": pos["entry_ts"], "exit_ts": b["ts"],
+        "entry": round(pos["E"], 2), "mode": pos["mode"],
+        "S": round(pos["S"], 2),
+        "vol_ratio": round(pos["vol_ratio"], 3),
+        "rsi_entry": round(pos["rsi_entry"], 1),
+        "free_space_pct": round(pos["free_space"] * 100, 2),
+        "tp2_frac_pct": round(pos["tp2_frac"] * 100, 2),
+        "cat": round(pos["cat"], 2),
+        "tp1": round(pos["tp1"], 2) if pos["tp1"] is not None else None,
+        "tp2": round(pos["tp2"], 2),
+        "nights": pos["nights"], "bars_held": i - pos["entry_i"],
+        "notional_eur": round(pos["notional"], 2),
+        "legs": {"leg1": pos["leg1"], "leg2": pos["leg2"]},
+        "pnl_eur": round(pnl, 2),
+        "pct_on_notional": round(pnl / pos["notional"] * 100, 3),
+    })
+
+
+def simulate_short_v2(h4: list[dict], d1: list[dict], cfg,
+                      mode: str = "A",
+                      spec: ShortSpecV2 | None = None) -> dict[str, Any]:
+    """One pass of the pre-registered v2 variant (Mode A or B). Same
+    audited data layer and cost model as v1; the rules above are the
+    Pine script's, translated mechanically."""
+    sp = spec or ShortSpecV2()
+    daily = _daily_arrays_v2(d1, sp)
+    ind = ShortH4()
+    cash = cfg.max_notional_eur
+    peak = cash
+    max_dd = 0.0
+    trades: list[dict[str, Any]] = []
+    pos: dict[str, Any] | None = None
+    d_ptr = -1
+    diag = {"regime_bars": 0, "breakdown_bars": 0, "no_cross_skips": 0,
+            "rsi_rejects": 0, "vol_rejects": 0, "space_rejects": 0}
+    eq_points: list[tuple[int, float]] = []
+    first_trade_i: int | None = None
+    prev_close: float | None = None
+    prev_s: float | None = None
+    last_pivot: tuple[float, float] | None = None
+    bull_div = False
+
+    def open_share(p: dict) -> float:
+        return sum(p["leg_share"][leg] for leg in ("leg1", "leg2")
+                   if p[f"{leg}_open"])
+
+    for i, b in enumerate(h4):
+        if i and h4[i - 1]["ts"] % SHORT_DAY == 72000:
+            prev = h4[i - 1]
+            eqv = cash
+            if pos is not None:
+                eqv = pos["cash_after"] + pos["notional"] * open_share(pos) \
+                    * _nav_factor(pos, prev["close"])
+            peak = max(peak, eqv)
+            max_dd = max(max_dd, (peak - eqv) / peak if peak else 0.0)
+            eq_points.append((prev["ts"], eqv))
+
+        tc = b["ts"] + SHORT_H4
+        ind.update(b)
+        while d_ptr + 1 < len(d1) and d1[d_ptr + 1]["ts"] + SHORT_DAY <= tc:
+            d_ptr += 1
+
+        # crossunder state (evaluated on every bar, as in the script)
+        s_now = daily["roll10"][d_ptr] if d_ptr >= 0 else None
+        cross = (s_now is not None and prev_close is not None
+                 and prev_s is not None
+                 and b["close"] < s_now and prev_close > prev_s)
+
+        # global RSI pivot-low tracker (Pine: ta.pivotlow(rsi, 3, 3))
+        bull_div = False
+        j = i - sp.div_right
+        if j >= sp.div_left and ind.rsi_hist[j] is not None:
+            vals_ok = all(ind.rsi_hist[j - k] is not None
+                          and ind.rsi_hist[j + k] is not None
+                          for k in range(1, sp.div_left + 1))
+            if vals_ok:
+                rj = ind.rsi_hist[j]
+                if all(rj < ind.rsi_hist[j - k] for k in range(1, sp.div_left + 1)) \
+                        and all(rj < ind.rsi_hist[j + k]
+                                for k in range(1, sp.div_right + 1)):
+                    if (last_pivot is not None
+                            and h4[j]["low"] < last_pivot[0]
+                            and rj > last_pivot[1]):
+                        bull_div = True
+                    last_pivot = (h4[j]["low"], rj)
+
+        if pos is not None:
+            e = pos["E"]
+            # 1. catastrophe wick (the whole open position; in Mode B
+            #    only before TP1 - after TP1 the profit-lock stop rules)
+            if not pos["tp1_hit"] and b["high"] >= pos["cat"]:
+                _v2_exit(pos, b, pos["cat"], "catastrophe", sp,
+                         tuple(l for l in ("leg1", "leg2")
+                               if pos[f"{l}_open"]))
+            else:
+                # 2. TP1 wick (Mode B): -5 % sells 50 %
+                if (pos["tp1"] is not None and not pos["tp1_hit"]
+                        and pos["leg1_open"]
+                        and b["low"] <= pos["tp1"]):
+                    _v2_exit(pos, b, pos["tp1"], "tp1", sp, ("leg1",))
+                    pos["tp1_hit"] = True
+                    pos["nights_tp1"] = pos["nights"]
+                # 3. profit-lock trailing stop (Mode B after TP1): a
+                #    wick at entry - (1.5 % + 0.1 %/night past night 5)
+                if pos["tp1_hit"] and pos["leg2_open"]:
+                    be_frac = sp.be_base + sp.be_night * max(
+                        0, pos["nights"] - sp.be_free_nights)
+                    if b["high"] >= e * (1 - be_frac):
+                        _v2_exit(pos, b, e * (1 - be_frac), "breakeven",
+                                 sp, ("leg2",))
+                # 4. TP2 wick
+                if pos["leg2_open"] and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg2",))
+                if pos["leg1_open"] and not pos["leg2_open"] \
+                        and b["low"] <= pos["tp2"]:
+                    _v2_exit(pos, b, pos["tp2"], "tp2", sp, ("leg1",))
+            # 5. night accrual at the 00:00 UTC reset + time stop
+            if open_share(pos) > 0 and b["ts"] % SHORT_DAY == 72000:
+                pos["F"] *= (2.0 - b["close"] / pos["p_ds"])
+                pos["F"] *= (1 - sp.fee_night)
+                pos["nights"] += 1
+                pos["p_ds"] = b["close"]
+                if pos["nights"] >= sp.max_nights:
+                    _v2_exit(pos, b, b["close"], "time", sp,
+                             tuple(l for l in ("leg1", "leg2")
+                                   if pos[f"{l}_open"]))
+            # 6. close-based exits: structure (disabled after TP1),
+            #    then the RSI-pivot divergence exit once >= +6 % latent
+            if not pos["tp1_hit"] and open_share(pos) > 0 \
+                    and b["close"] > pos["struct_stop"]:
+                _v2_exit(pos, b, b["close"], "structure", sp,
+                         tuple(l for l in ("leg1", "leg2")
+                               if pos[f"{l}_open"]))
+            if (bull_div and open_share(pos) > 0
+                    and (e - b["close"]) / e >= sp.div_gain):
+                _v2_exit(pos, b, b["close"], "divergence", sp,
+                         tuple(l for l in ("leg1", "leg2")
+                               if pos[f"{l}_open"]))
+            if open_share(pos) <= 0:
+                cash = pos["cash_after"]
+                _v2_finalize(trades, pos, b, i)
+                pos = None
+            prev_close = b["close"]
+            prev_s = s_now
+            continue
+
+        # ---- idle: the signal gates --------------------------------
+        if s_now is not None:
+            below = b["close"] < s_now and prev_close is not None \
+                and prev_close > (prev_s if prev_s is not None else s_now)
+            if b["close"] < s_now and not below:
+                diag["no_cross_skips"] += 1
+        if cross:
+            in_regime = (d_ptr + 1 >= SHORT_DAILY_WARMUP
+                         and d1[d_ptr]["close"] < daily["ema200"][d_ptr]
+                         and ind.ema50_flat(sp.ema50_lag))
+            if in_regime and i >= SHORT_H4_WARMUP:
+                diag["regime_bars"] += 1
+                diag["breakdown_bars"] += 1
+                vs = ind.vol_sma()
+                rsi = ind.rsi()
+                m = daily["roll45"][d_ptr]
+                space = ((b["close"] - m) / b["close"]
+                         if (m is not None and b["close"] > 0) else None)
+                if rsi is None or not sp.rsi_lo <= rsi <= sp.rsi_hi:
+                    diag["rsi_rejects"] += 1
+                elif vs is None or vs <= 0:
+                    diag["vol_rejects"] += 1
+                else:
+                    v_ratio = b.get("volume", 0.0) / vs
+                    if not sp.vol_lo <= v_ratio <= sp.vol_hi:
+                        diag["vol_rejects"] += 1
+                    elif space is None or space < sp.min_space:
+                        diag["space_rejects"] += 1
+                    else:
+                        e = float(b["close"])
+                        atr4 = ind.atr() or 0.0
+                        cat_frac = (min(max(sp.cat_min,
+                                            sp.cat_atr_mult * atr4 / e),
+                                       sp.cat_max) if e > 0 else sp.cat_min)
+                        tp2_frac = (min(sp.tp2_hi, max(sp.tp2_lo,
+                                     sp.tp2_space_mult * space))
+                                    if mode == "A" else sp.tp2_frac_b)
+                        pos = {
+                            "mode": mode, "S": s_now, "E": e,
+                            "entry_ts": b["ts"], "entry_i": i,
+                            "vol_ratio": v_ratio, "rsi_entry": rsi,
+                            "free_space": space, "tp2_frac": tp2_frac,
+                            "notional": cash, "cash_before": cash,
+                            "cash_after": 0.0,
+                            "cat": e * (1 + cat_frac),
+                            "tp1": e * (1 - sp.tp1_frac) if mode == "B"
+                            else None,
+                            "tp2": e * (1 - tp2_frac),
+                            "struct_stop": s_now * (1 + sp.struct_prem),
+                            "leg_share": ({"leg1": 1.0, "leg2": 0.0}
+                                          if mode == "A"
+                                          else {"leg1": 0.5, "leg2": 0.5}),
+                            "leg1_open": True, "leg2_open": mode == "B",
+                            "leg1": None, "leg2": None,
+                            "nights": 0, "nights_tp1": None,
+                            "tp1_hit": False,
+                            "p_ds": _day_start_price(h4, i),
+                            "F": 1.0,
+                        }
+                        pos["F"] = (1.0 / (2.0 - e / pos["p_ds"])
+                                    if pos["p_ds"] else 1.0)
+                        if first_trade_i is None:
+                            first_trade_i = i
+        prev_close = b["close"]
+        prev_s = s_now
+
+    if pos is not None and open_share(pos) > 0:
+        legs = tuple(l for l in ("leg1", "leg2") if pos[f"{l}_open"])
+        _v2_exit(pos, h4[-1], h4[-1]["close"], "end_of_data", sp, legs)
+        cash = pos["cash_after"]
+        _v2_finalize(trades, pos, h4[-1], len(h4) - 1)
+        pos = None
+
+    wins = [t for t in trades if t["pnl_eur"] > 0]
+    yearly: dict[str, list[float]] = {}
+    for ts, v in eq_points:
+        yr = str(datetime.fromtimestamp(ts, timezone.utc).year)
+        if yr not in yearly:
+            yearly[yr] = [v, v]
+        yearly[yr][1] = v
+    exits: dict[str, int] = {}
+    for t in trades:
+        for leg in (t["legs"]["leg1"], t["legs"]["leg2"]):
+            if leg:
+                exits[leg["reason"]] = exits.get(leg["reason"], 0) + 1
+    return {
+        "mode": mode, "budget_eur": cfg.max_notional_eur,
+        "sizing": "100_pct_equity",
+        "h4_bars": len(h4), "daily_bars": len(d1),
+        "trading_start_utc": (
+            datetime.fromtimestamp(
+                h4[first_trade_i]["ts"], timezone.utc).isoformat()
+            if first_trade_i is not None else None),
+        "trades": len(trades), "wins": len(wins),
+        "win_rate": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "total_pnl_eur": round(cash - cfg.max_notional_eur, 2),
+        "return_pct": round((cash / cfg.max_notional_eur - 1) * 100, 2),
+        "max_dd_pct": round(max_dd * 100, 2),
+        "avg_nights": round(statistics.fmean(
+            [t["nights"] for t in trades]), 1) if trades else None,
+        "avg_pnl_eur": round(statistics.fmean(
+            [t["pnl_eur"] for t in trades]), 2) if trades else None,
+        "exits": exits,
+        "yearly_mtm_pct": {k: round((v[1] / v[0] - 1) * 100, 1)
+                           for k, v in sorted(yearly.items())},
+        "diagnostics": diag,
+        "trade_log": trades,
+    }
+
+
 async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
     async with httpx.AsyncClient(timeout=60) as http:
@@ -1228,6 +1579,24 @@ async def run_backtest(config: SessionConfig | None = None,
                               f"daily={len(d1s)}"}
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         short = {"error": str(exc)[:160]}
+    # Pre-registered v2 variant (the Pine-script rules, Mode A + Mode B),
+    # same data layer and cost model, run in the same pass.
+    short_v2: dict[str, Any] | None = None
+    try:
+        h4v2, h4_src2 = await fetch_h4_ohlcv(cfg)
+        d1v2 = fbars if (fbars is not None and len(fbars) >= 400) else d1
+        if len(h4v2) >= 220 and len(d1v2) >= 400:
+            short_v2 = {
+                "mode_a": simulate_short_v2(h4v2, d1v2, cfg, "A"),
+                "mode_b": simulate_short_v2(h4v2, d1v2, cfg, "B"),
+                "h4_source": h4_src2,
+                "daily_source": "fusion" if d1v2 is fbars else "yahoo",
+            }
+        else:
+            short_v2 = {"error": f"insufficient history: h4={len(h4v2)} "
+                                 f"daily={len(d1v2)}"}
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        short_v2 = {"error": str(exc)[:160]}
     return {
         "bars": len(h4),
         "window_utc": [
@@ -1246,4 +1615,5 @@ async def run_backtest(config: SessionConfig | None = None,
         "daily": daily,
         "fusion_parity": fusion_parity,
         "short_breakdown": short,
+        "short_breakdown_v2": short_v2,
     }

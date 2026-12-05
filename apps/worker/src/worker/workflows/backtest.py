@@ -32,6 +32,7 @@ class BacktestResult(BaseModel):
     daily: list[dict[str, Any]] | None = None
     fusion_parity: dict[str, Any] | None = None
     short_breakdown: dict[str, Any] | None = None
+    short_breakdown_v2: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -59,4 +60,5 @@ class Backtest:
             variants=out["variants"],
             daily=out["daily"], fusion_parity=out.get("fusion_parity"),
             short_breakdown=out.get("short_breakdown"),
+            short_breakdown_v2=out.get("short_breakdown_v2"),
         )

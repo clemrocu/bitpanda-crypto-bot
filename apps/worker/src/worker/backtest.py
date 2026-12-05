@@ -704,7 +704,8 @@ DAILY_RANGE = "10y"
 # 1 % liquidation fee, negative-balance protection.
 DAILY_LEV_MODES = ("ema200_short_1s", "ema200_margin_2x",
                    "ema200_margin_2x_hi", "ema200_short_1s_momo",
-                   "ema200_margin_2x_momo")
+                   "ema200_margin_2x_momo", "crash_short_1s",
+                   "rebound_margin_2x")
 DAILY_LEV_SPEC = {
     "ema200_short_1s": {"side": "short", "night_fee": 0.001,
                         "exit_fee": 0.01},
@@ -721,6 +722,17 @@ DAILY_LEV_SPEC = {
                              "exit_fee": 0.01, "confirm_ema50": True},
     "ema200_margin_2x_momo": {"side": "long", "lev": 2.0, "day_fee": 0.0018,
                               "exit_fee": 0.003, "confirm_ema50": True},
+    # Event-driven setups (pre-registered round-number thresholds, no
+    # tuning): a BRUTAL CRASH = 7-day return <= -25 % -> short BTC1S
+    # (ride the fall), a POWERFUL REBOUND = 7-day return >= +20 % ->
+    # margin 2x long (ride the bounce). Pure event triggers (no regime
+    # filter: the event IS the setup), one position at a time, fixed
+    # 30-day time exit, vehicle fee models unchanged.
+    "crash_short_1s": {"side": "short", "night_fee": 0.001, "exit_fee": 0.01,
+                       "event_7d": -0.25, "hold_days": 30},
+    "rebound_margin_2x": {"side": "long", "lev": 2.0, "day_fee": 0.0018,
+                          "exit_fee": 0.003, "event_7d": 0.20,
+                          "hold_days": 30},
 }
 
 
@@ -735,9 +747,12 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
     short overlay is the exact mirror of the long one (short while
     close < EMA200). The "_momo" variants add the pre-registered EMA50
     short-term confirmation: entries need both flags, exits ride the
-    EMA50 cross. Evidence for the push advisory only: the API cannot
-    trade margin and L-Tokens need manual terms acceptance, so the bot
-    never executes these.
+    EMA50 cross. The event modes ("crash_short_1s": 7-day return
+    <= -25 % -> short; "rebound_margin_2x": 7-day return >= +20 % ->
+    2x long) are pure event triggers with a fixed 30-day time exit.
+    Evidence for the push advisory only: the API cannot trade margin
+    and L-Tokens need manual terms acceptance, so the bot never
+    executes these.
 
     Daily-granularity model: liquidation barriers are checked at each
     daily close, intraday paths are not simulated (a real forced close
@@ -768,6 +783,7 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
         e50 = c if e50 is None else (
             c * (2.0 / 51) + e50 * (1 - 2.0 / 51))
         confirm = bool(spec.get("confirm_ema50"))
+        hold_days = spec.get("hold_days")
         want_long = e200 is not None and c > e200
         want_short = e200 is not None and c < e200
         # momo modes: entries need the regime flag AND the EMA50
@@ -778,6 +794,7 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
         long_entry = want_long and (not confirm or c > e50)
         long_exit = (c < e50) if confirm else not want_long
         if pos is not None:
+            days_held = i - pos["i"]
             if short:
                 r = c / pos["prev_close"] - 1.0
                 pos["prev_close"] = c
@@ -785,7 +802,9 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
                 if nav <= 0.0:  # negative-balance protection
                     nav = 0.0
                 forced = nav <= 0.5 * pos["eq0"]
-                if forced or short_exit:
+                do_exit = forced or (days_held >= hold_days if hold_days
+                                     else short_exit)
+                if do_exit:
                     proceeds = nav * (1 - spec["exit_fee"])
                     _daily_close_trade(trades, pos, c, b["ts"], i, proceeds)
                     trades[-1]["side"] = "short"
@@ -797,12 +816,13 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
                     pos["nav"] = nav
                     equity = nav
             else:
-                days_held = i - pos["i"]
                 notional = spec["lev"] * pos["eq0"] * (c / pos["entry"])
                 debt = pos["eq0"] * (1 + spec["day_fee"] * days_held)
                 eq = notional - debt
                 forced = eq <= 0.10 * pos["eq0"]
-                if forced or long_exit:
+                do_exit = forced or (days_held >= hold_days if hold_days
+                                     else long_exit)
+                if do_exit:
                     if forced:
                         eq = max(0.0, eq - 0.01 * notional)
                     proceeds = max(0.0, eq - spec["exit_fee"] * notional)
@@ -816,7 +836,17 @@ def simulate_daily_lev(bars: list[dict], cfg, *, mode: str = "ema200_short_1s"
                 else:
                     equity = eq
         if pos is None:
-            if i < 200:
+            ev = spec.get("event_7d")
+            if ev is not None:
+                # event-driven: from the first bar where the 7-day return
+                # exists (no EMA warm-up: the event IS the setup)
+                r7 = (c / closes[-8] - 1.0) if len(closes) >= 8 else None
+                hit = r7 is not None and (
+                    (ev < 0 and r7 <= ev) or (ev > 0 and r7 >= ev))
+                if hit:
+                    pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,
+                           "eq0": equity, "nav": equity, "prev_close": c}
+            elif i < 200:
                 pass  # full EMA200 warm-up: the advisory never trades seed noise
             elif short and short_entry:
                 pos = {"entry": c, "ts": b["ts"], "i": i, "cost": equity,

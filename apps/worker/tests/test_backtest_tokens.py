@@ -587,6 +587,49 @@ def check_daily_lev_momo():
     return "daily lev momo: EMA50 confirmation entries/exits hand-checked"
 
 
+def check_daily_lev_events():
+    # brutal crash: 7-day return -26 % <= -25 % -> short BTC1S at 74,
+    # 30 flat nights of 0.1 % financing then the time exit + 1 % fee
+    bars = _day_bars(300, 100.0)
+    bars.append(_day(300, 74.0))    # 7d return -26 % -> event
+    for k in range(1, 31):
+        bars.append(_day(300 + k, 74.0))   # 30 days held, flat
+    res = backtest.simulate_daily_lev(bars, config, mode="crash_short_1s")
+    assert res["trades"] == 1 and res["liquidations"] == 0, res
+    t = res["trade_log"][0]
+    assert t["days"] == 30 and t["side"] == "short", t
+    expected = ((0.999 ** 30) * 0.99 - 1) * 100
+    assert abs(t["pct"] - expected) < 0.01, (t["pct"], expected)
+    # a mere -10 % week is NOT the event
+    calm = _day_bars(300, 100.0)
+    calm.append(_day(300, 90.0))
+    res_calm = backtest.simulate_daily_lev(calm, config, mode="crash_short_1s")
+    assert res_calm["trades"] == 0, res_calm
+    # powerful rebound: 7-day return +21 % >= +20 % -> margin 2x at 121,
+    # 30 days of funding then the 0.3 % closing fee
+    bars2 = _day_bars(300, 100.0)
+    bars2.append(_day(300, 121.0))   # 7d return +21 % -> event
+    for k in range(1, 31):
+        bars2.append(_day(300 + k, 121.0))
+    res2 = backtest.simulate_daily_lev(bars2, config,
+                                      mode="rebound_margin_2x")
+    assert res2["trades"] == 1 and res2["liquidations"] == 0, res2
+    t2 = res2["trade_log"][0]
+    assert t2["days"] == 30 and t2["side"] == "long" and t2["lev"] == 2.0, t2
+    expected2 = (2.0 - 1.0 - 0.0018 * 30 - 0.003 * 2.0 - 1.0) * 100
+    assert abs(t2["pct"] - expected2) < 0.01, (t2["pct"], expected2)
+    # rebound entry annihilated by the follow-through crash: liquidation
+    bars3 = _day_bars(300, 100.0)
+    bars3.append(_day(300, 121.0))
+    bars3.append(_day(301, 60.0))    # -50 % day vs the 2x margin entry
+    res3 = backtest.simulate_daily_lev(bars3, config,
+                                      mode="rebound_margin_2x")
+    assert res3["trades"] == 1 and res3["liquidations"] == 1, res3
+    t3 = res3["trade_log"][0]
+    assert t3["liquidated"] and t3["pct"] == -100.0, t3
+    return "daily lev events: crash/rebound triggers + time exit + wipeout"
+
+
 def check_fusion_parse():
     payload = [
         {"timestamp": 86400 * 3, "open": 100.0, "high": 101.0, "low": 99.0,
@@ -662,6 +705,7 @@ def main() -> int:
         check_daily_short_1s,
         check_daily_margin_2x,
         check_daily_lev_momo,
+        check_daily_lev_events,
         check_fusion_parse,
         check_daily_parity,
     ]

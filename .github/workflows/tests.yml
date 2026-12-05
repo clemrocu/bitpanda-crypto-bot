@@ -39,6 +39,7 @@ jobs:
           ./.venv/bin/python apps/worker/tests/test_backtest_v5.py
           ./.venv/bin/python apps/worker/tests/test_backtest_v6_diag.py
           ./.venv/bin/python apps/worker/tests/test_backtest_v6.py
+          ./.venv/bin/python apps/worker/tests/test_backtest_v7.py
       - uses: astral-sh/setup-uv@v10.4.0
       - name: Frozen-lock sync diagnosis (non-blocking, never fails the job)
         run: |

@@ -2891,6 +2891,132 @@ async def fetch_h1(symbol: str, interval: str, rng: str) -> list[dict]:
     return h1
 
 
+# ---------------------------------------------------------------------------
+# v7 phase A: feasibility map. Records entry events (four timing types in
+# the deep-bear gate context) plus the RAW forward H4 paths, so that any
+# exit policy can be replayed offline under the real cost model. The
+# engine takes NO strategy decision here - pre-registered 06/12/2026.
+# ---------------------------------------------------------------------------
+
+V7_PATH_NIGHTS = 8          # nights of forward path per event
+V7_PATH_MAX_BARS = 60       # hard cap on recorded bars per event
+
+
+def v7_feasibility(d1: list[dict], h4: list[dict], cfg) -> dict[str, Any]:
+    """Event map for the v7 study: E1 gate-red midnight close (v6
+    baseline), E2 first H4 close below the previous day's low, E3
+    failed bounce confirmed at the 20:00 UTC close, E4 post-panic
+    (gate day with a <= -5 % daily return). Gates (G1 bear, G2 EMA200
+    20d-slope <= 0, G3 drawdown <= -20 %) come from the long daily
+    series, evaluated at J for E1/E4 and at J-1 (known at entry time)
+    for E2/E3. Entry prices/timestamps come from the deep H4 venue.
+    Per event the forward bars (up to the 8th midnight close) are
+    recorded as [ts, high, low, close] rounded arrays."""
+    sp = ShortSpecV6()
+    gates, _day_by_ts = _v6_daily_gates(d1, sp)
+    bars_by_day: dict[int, list[dict]] = {}
+    idx_by_ts: dict[int, int] = {}
+    for i, b in enumerate(h4):
+        d_ts = int(b["ts"]) - (int(b["ts"]) % SHORT_DAY)
+        bars_by_day.setdefault(d_ts, []).append(b)
+        idx_by_ts[int(b["ts"])] = i
+
+    def record(etype: str, entry_ts: int, price: float,
+               g_ctx: dict, ret_ctx: float | None) -> None:
+        i0 = idx_by_ts.get(entry_ts)
+        if i0 is None:
+            return
+        bars: list[list[float]] = []
+        midnights = 0
+        for b in h4[i0 + 1:i0 + 1 + V7_PATH_MAX_BARS]:
+            bars.append([int(b["ts"]),
+                         round(float(b["high"]), 1),
+                         round(float(b["low"]), 1),
+                         round(float(b["close"]), 1)])
+            if int(b["ts"]) % SHORT_DAY == 72000:
+                midnights += 1
+                if midnights >= V7_PATH_NIGHTS:
+                    break
+        events.append({
+            "type": etype,
+            "split": "design" if entry_ts >= SHORT_STUDY_DESIGN_START
+            else "validation",
+            "entry_ts": int(entry_ts),
+            "entry_price": round(float(price), 1),
+            "gate_dist_ema200_pct":
+                None if g_ctx is None else round(
+                    (g_ctx["close"] / g_ctx["ema"] - 1) * 100, 2),
+            "gate_slope20_pct":
+                None if g_ctx is None
+                else (None if g_ctx["slope20_pct"] is None
+                      else round(g_ctx["slope20_pct"], 3)),
+            "gate_dd_pct":
+                None if g_ctx is None else round(g_ctx["dd_pct"], 2),
+            "gate_day_ret_pct":
+                None if ret_ctx is None else round(ret_ctx * 100, 2),
+            "bars": bars,
+        })
+
+    events: list[dict[str, Any]] = []
+    for j in range(sp.warmup_days + 1, len(d1)):
+        day_ts = int(d1[j]["ts"])
+        bars = bars_by_day.get(day_ts, [])
+        prev_bars = bars_by_day.get(day_ts - SHORT_DAY, [])
+        if len(bars) < 6 or len(prev_bars) < 6:
+            continue
+        g = gates[j]
+        gp = gates[j - 1]
+        ret_j = (g["close"] / gates[j - 1]["close"] - 1
+                 if gates[j - 1]["close"] else 0.0)
+        midnight_close = float(bars[-1]["close"])   # bars sorted by ts
+        # E1 / E4: entry at this day's midnight close
+        if g["gate"] and g["red"]:
+            record("e1", int(bars[-1]["ts"]), midnight_close, g, ret_j)
+            if ret_j <= -0.05:
+                record("e4", int(bars[-1]["ts"]), midnight_close, g, ret_j)
+        # E2: first H4 close strictly below the previous day's low
+        if gp["gate"]:
+            # gate-day return (j-1): known at the intraday entry time
+            ret_gate = (gp["close"] / gates[j - 2]["close"] - 1
+                        if j >= 2 and gates[j - 2]["close"] else 0.0)
+            prev_low = min(float(b["low"]) for b in prev_bars)
+            for b in bars:
+                if float(b["close"]) < prev_low:
+                    record("e2", int(b["ts"]), float(b["close"]), gp,
+                           ret_gate)
+                    break
+            # E3: intraday break above the previous midnight close that
+            # fails by the 20:00 UTC close
+            prev_mid = float(prev_bars[-1]["close"])
+            intraday_hi = max(float(b["high"]) for b in bars[:5])
+            close_2000 = float(bars[4]["close"]) \
+                if int(bars[4]["ts"]) % SHORT_DAY == 57600 else None
+            if (intraday_hi > prev_mid and close_2000 is not None
+                    and close_2000 < prev_mid):
+                record("e3", int(bars[4]["ts"]), close_2000, gp,
+                       ret_gate)
+
+    counts: dict[str, dict[str, int]] = {}
+    for ev in events:
+        c = counts.setdefault(ev["type"],
+                               {"validation": 0, "design": 0,
+                                "total": 0, "paths_with_8_nights": 0})
+        c[ev["split"]] += 1
+        c["total"] += 1
+        if sum(1 for b in ev["bars"] if b[0] % SHORT_DAY == 72000) \
+                >= V7_PATH_NIGHTS:
+            c["paths_with_8_nights"] += 1
+    return {
+        "mode": "v7_feasibility_map",
+        "nights_per_event": V7_PATH_NIGHTS,
+        "daily_bars": len(d1), "h4_bars": len(h4),
+        "cost_model": {"fee_in": 0.0, "fee_out": sp.fee_out,
+                       "fee_night": sp.fee_night},
+        "counts": counts,
+        "events": events,
+    }
+
+
 def _to_h4v(h1: list[dict]) -> list[dict]:
     """Aggregate closed 1h candles (oldest first) into complete H4 buckets
     with OHLCV (volume summed). Same convention as strategy.to_h4."""
@@ -3087,6 +3213,9 @@ async def run_backtest(config: SessionConfig | None = None,
                                                     source="fusion_daily")
                                      if d1v3 is not None else None),
                 },
+                # v7 phase A: feasibility map (entry events + raw
+                # forward paths, no strategy decision in the engine).
+                "v7_feasibility": v7_feasibility(d1, h4v3, cfg),
             }
         else:
             v3 = {"error": f"insufficient history: h4={len(h4v3)} "

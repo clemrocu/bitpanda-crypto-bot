@@ -35,10 +35,11 @@ class SessionConfig(BaseModel):
     # BTC-EUR: +6 772 % net, ~4.5 trades/year), "swing" = the H4 pullback
     # strategy (legacy dry-run, kept runnable for comparison)
     strategy_mode: str = "daily"
-    # daily regime data: the 10y range matches the validated backtest window
-    # exactly (same EMA200 seeding -> same signal); the partial current day
-    # is dropped, decisions happen on CLOSED UTC days
-    yahoo_daily_range: str = "10y"
+    # daily regime data: 1h bars aggregated to UTC-midnight days in code
+    # (Yahoo's own 1d interval lags by hours; the 1h feed is fresh, so a
+    # daily close is available within one poll of 00:00 UTC). 2 years of
+    # history = ~730 closes, EMA200 fully converged.
+    yahoo_daily_range: str = "2y"
     daily_bars_min: int = 200       # EMA200 warm-up floor for a live signal
 
     # signal (H4 trend + pullback, LONG only)

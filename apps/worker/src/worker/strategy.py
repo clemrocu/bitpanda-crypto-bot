@@ -69,6 +69,36 @@ def to_h4(h1: list[dict]) -> list[dict]:
     return out
 
 
+def to_d1(h1: list[dict]) -> list[dict]:
+    """Aggregate closed 1h candles (oldest first) into daily buckets aligned
+    on UTC midnight, the exact boundary the validated backtest used. Only
+    complete 24-hour days are kept: the current partial day (and days with
+    missing hours) never produce a signal. Fresh: a day closes at 00:00 UTC
+    and the 1h feed serves it immediately, unlike Yahoo's own 1d interval
+    which lags by hours."""
+    day = 86400
+    buckets: dict[int, dict] = {}
+    for c in h1:
+        start = (c["ts"] // day) * day
+        b = buckets.get(start)
+        if b is None:
+            b = {"ts": start, "open": c["open"], "high": c["high"],
+                 "low": c["low"], "close": c["close"], "n": 1}
+            buckets[start] = b
+        else:
+            b["high"] = max(b["high"], c["high"])
+            b["low"] = min(b["low"], c["low"])
+            b["close"] = c["close"]
+            b["n"] += 1
+    out = []
+    for start in sorted(buckets):
+        b = buckets[start]
+        if b["n"] == 24:  # only complete UTC days
+            out.append({"ts": b["ts"], "open": b["open"], "high": b["high"],
+                        "low": b["low"], "close": b["close"]})
+    return out
+
+
 def h4_trend(h4: list[dict]) -> str | None:
     """"up" / None from H4 EMA alignment (long only; no "down" side)."""
     if len(h4) < 210:
@@ -153,9 +183,10 @@ def daily_regime(bars_1d: list[dict], min_bars: int = 200) -> dict | None:
     """EMA200 daily regime = the 10y-validated ``ema200_filter``: long while
     the last CLOSED UTC daily close is above the EMA200, cash otherwise.
 
-    Same EMA seeding as the backtest (first close of the fetched window),
-    so the live signal on the same bars equals the simulated one. None when
-    the daily history is insufficient."""
+    Live parity with the backtest: same EMA formula and seeding (first
+    close); on a 2-year fetch the EMA200 warm-up residual vs the 10-year
+    backtest window is < 0.07 % of the EMA value, negligible for the
+    close-vs-EMA200 comparison. None when the history is insufficient."""
     if len(bars_1d) < max(min_bars, 2):
         return None
     closes = [b["close"] for b in bars_1d]

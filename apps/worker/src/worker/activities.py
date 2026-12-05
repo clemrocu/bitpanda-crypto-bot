@@ -248,12 +248,13 @@ async def read_market(config: SessionConfig) -> dict[str, Any]:
 # ------------------------------------------------------------------
 @workflows.activity(start_to_close_timeout=TIMEOUT)
 async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
-    """Closed UTC daily bars + the EMA200 regime computed on them. The 10y
-    range matches the validated backtest window exactly (same EMA200 seeding
-    -> same signal); the current partial day is dropped: decisions happen on
-    closed days only."""
+    """Closed UTC daily bars + the EMA200 regime computed on them. Daily
+    bars are aggregated from the FRESH 1h feed (Yahoo's own 1d interval
+    lags by hours): a UTC day closes at 00:00 UTC and is complete here
+    within one poll, the exact boundary of the validated backtest. Days
+    with missing hours never produce a signal."""
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{config.yahoo_symbol}"
-    params = {"interval": "1d", "range": config.yahoo_daily_range}
+    params = {"interval": config.yahoo_interval, "range": config.yahoo_daily_range}
     async with httpx.AsyncClient(timeout=30) as http:
         try:
             res = await http.get(url, params=params,
@@ -269,14 +270,15 @@ async def read_daily_market(config: SessionConfig) -> dict[str, Any]:
         ts = result["timestamp"]
         q = result["indicators"]["quote"][0]
         now_epoch = datetime.now(timezone.utc).timestamp()
-        bars = [
+        h1 = [
             {"ts": t, "open": float(o), "high": float(h),
              "low": float(l), "close": float(c)}
             for t, o, h, l, c in zip(ts, q["open"], q["high"], q["low"],
                                      q["close"])
-            if None not in (o, h, l, c) and t + 86400 <= now_epoch
+            if None not in (o, h, l, c) and t + 3600 <= now_epoch
         ]
-        bars.sort(key=lambda b: b["ts"])
+        h1.sort(key=lambda b: b["ts"])
+        bars = strategy.to_d1(h1)
     except (KeyError, IndexError, TypeError, ValueError):
         return {"daily_bars": 0, "regime": None, "read_error": "yahoo parse"}
     regime = strategy.daily_regime(bars, min_bars=config.daily_bars_min)

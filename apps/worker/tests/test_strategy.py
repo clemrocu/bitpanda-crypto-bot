@@ -197,6 +197,23 @@ def check_daily_regime():
     return "daily_regime (EMA200 filter, backtest parity)"
 
 
+def check_to_d1():
+    # 3 days of 1h bars: 2 complete UTC days, the 3rd partial
+    bars = h1_bars(24 * 2 + 5)  # 53 hours
+    d1 = strategy.to_d1(bars)
+    assert len(d1) == 2, d1
+    assert d1[0]["ts"] == 0 and d1[1]["ts"] == 86400
+    assert d1[0]["open"] == bars[0]["open"], "day open = first hour open"
+    assert d1[0]["close"] == bars[23]["close"], "day close = last hour close"
+    assert d1[0]["high"] == max(b["high"] for b in bars[0:24])
+    assert d1[0]["low"] == min(b["low"] for b in bars[0:24])
+    # a day with one missing hour never yields a bar
+    gapped = h1_bars(48)
+    del gapped[30]  # hole in day 2
+    assert len(strategy.to_d1(gapped)) == 1, "incomplete day dropped"
+    return "to_d1 aggregation (UTC days, 24 h only)"
+
+
 def main() -> int:
     checks = [
         check_ema,
@@ -207,6 +224,7 @@ def main() -> int:
         check_analyze_counterexamples,
         check_reconstruct_exit,
         check_daily_regime,
+        check_to_d1,
     ]
     names = []
     for fn in checks:

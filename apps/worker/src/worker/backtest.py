@@ -2926,13 +2926,16 @@ def v7_feasibility(d1: list[dict], h4: list[dict], cfg) -> dict[str, Any]:
         i0 = idx_by_ts.get(entry_ts)
         if i0 is None:
             return
-        bars: list[list[float]] = []
+        # transport-compact encoding: k = bar index offset from the
+        # entry bar (H4 grid-aligned, ts = entry_ts + k*14400), bar
+        # prices as integer EUR (0.003 % granularity at 30k BTC).
+        bars: list[list[int]] = []
         midnights = 0
         for b in h4[i0 + 1:i0 + 1 + V7_PATH_MAX_BARS]:
-            bars.append([int(b["ts"]),
-                         round(float(b["high"]), 1),
-                         round(float(b["low"]), 1),
-                         round(float(b["close"]), 1)])
+            bars.append([(int(b["ts"]) - entry_ts) // 14400,
+                         int(round(float(b["high"]))),
+                         int(round(float(b["low"]))),
+                         int(round(float(b["close"])))])
             if int(b["ts"]) % SHORT_DAY == 72000:
                 midnights += 1
                 if midnights >= V7_PATH_NIGHTS:
@@ -3003,7 +3006,8 @@ def v7_feasibility(d1: list[dict], h4: list[dict], cfg) -> dict[str, Any]:
                                 "total": 0, "paths_with_8_nights": 0})
         c[ev["split"]] += 1
         c["total"] += 1
-        if sum(1 for b in ev["bars"] if b[0] % SHORT_DAY == 72000) \
+        if sum(1 for k in ev["bars"]
+               if (ev["entry_ts"] + k[0] * 14400) % SHORT_DAY == 72000) \
                 >= V7_PATH_NIGHTS:
             c["paths_with_8_nights"] += 1
     return {

@@ -34,6 +34,7 @@ class BacktestResult(BaseModel):
     short_breakdown: dict[str, Any] | None = None
     short_breakdown_v2: dict[str, Any] | None = None
     v3_studies: dict[str, Any] | None = None
+    v7_page: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -48,10 +49,24 @@ class BacktestResult(BaseModel):
 class Backtest:
     @workflows.workflow.entrypoint
     async def run(self, config: SessionConfig | None = None,
-                  fee_side: float = 0.01) -> BacktestResult:
+                  fee_side: float = 0.01,
+                  v7_offset: int = 0,
+                  v7_limit: int | None = None) -> BacktestResult:
         out = await run_backtest(config, fee_side)
         if out.get("error"):
             return BacktestResult(status="error", error=out["error"])
+        v7_page: dict[str, Any] | None = None
+        studies = out.get("v3_studies")
+        if studies is not None and "v7_feasibility" in studies:
+            v7 = studies["v7_feasibility"]
+            events = v7.get("events", [])
+            if v7_limit is not None:
+                # transport pagination: the raw path map is too large
+                # for a single result payload; return one slice.
+                v7["events"] = events[v7_offset:v7_offset + v7_limit]
+                v7_page = {"offset": v7_offset, "limit": v7_limit,
+                           "returned": len(v7["events"]),
+                           "total": len(events)}
         return BacktestResult(
             status="ok", bars=out["bars"], window_utc=out["window_utc"],
             up_trend_bars=out["up_trend_bars"], up_trend_pct=out["up_trend_pct"],
@@ -62,5 +77,6 @@ class Backtest:
             daily=out["daily"], fusion_parity=out.get("fusion_parity"),
             short_breakdown=out.get("short_breakdown"),
             short_breakdown_v2=out.get("short_breakdown_v2"),
-            v3_studies=out.get("v3_studies"),
+            v3_studies=studies,
+            v7_page=v7_page,
         )

@@ -85,7 +85,7 @@ def build(scenario: dict[int, dict], n_days: int = 240):
     -20 % (the FIRST gate day). Then scenario days; unspecified days
     fall 0.25 %/day with flat bars."""
     f = (80.6 / 100.0) ** (1.0 / 219)
-    closes = [100.0 * f ** d for d in range(220)]
+    closes = [100000.0 * f ** d for d in range(220)]
     closes.append(closes[219] * 1.01)       # day 220: green bounce
     closes.append(closes[220] * 0.98)        # day 221: red, dd ~ -20.2 %
     for d in range(222, n_days):
@@ -190,22 +190,27 @@ check("no E3 when the 20:00 close stays above the prior midnight close",
 # ------------------------------------------------------------------
 print("scene 4: path shape (8 nights, raw bar arrays)")
 res, closes = run({222: {"closes": [C221 * 0.94] * 6}})
-p = ev(res, "e1")[0]["bars"]
-midnights = [b for b in p if b[0] % DAY == 72000]
-check("path starts at the bar AFTER the entry bar",
-      p[0][0] == BASE + 222 * DAY
-      and p[0][3] == round(closes[222], 1))
+ev1 = ev(res, "e1")[0]
+p = ev1["bars"]
+first_mid = ev1["entry_ts"]
+midnights = [b for b in p
+             if (first_mid + b[0] * 14400) % DAY == 72000]
+check("path starts at the bar AFTER the entry bar (k=1)",
+      p[0][0] == 1
+      and p[0][3] == int(round(closes[222])))
 check("exactly 8 midnight closes recorded, path ends on one",
-      len(midnights) == 8 and p[-1][0] % DAY == 72000
+      len(midnights) == 8
+      and (first_mid + p[-1][0] * 14400) % DAY == 72000
       and len(p) <= 60)
-check("bar arrays are [ts, high, low, close] with high >= low",
+check("bar arrays are [k, high, low, close] with high >= low",
       all(len(b) == 4 and b[1] >= b[2] for b in p))
 e2p = ev(res, "e2")
 if e2p:
     q = e2p[0]["bars"]
+    qm = [b for b in q
+          if (e2p[0]["entry_ts"] + b[0] * 14400) % DAY == 72000]
     check("intraday event path also starts right after its entry bar",
-          q[0][0] == e2p[0]["entry_ts"] + 14400
-          and sum(1 for b in q if b[0] % DAY == 72000) == 8)
+          q[0][0] == 1 and len(qm) == 8)
 else:
     check("intraday event path also starts right after its entry bar",
           False)

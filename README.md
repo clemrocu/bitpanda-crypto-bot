@@ -66,6 +66,23 @@ Le runner ne notifie (ntfy, `NTFY_TOPIC`) qu'en cas de **bascule ACHAT/VENTE**, 
 **kill-switch actif**, d'**échec de données** ou d'**erreur d'exécution**. Le reste du
 temps : silence, journal local (`state/journal.jsonl`).
 
+## Exécution GitHub Actions (option complémentaire)
+
+`.github/workflows/daily.yml` exécute `python -m btceur.daily` tous les jours à
+8 h UTC (9 h Paris en hiver) en dry-run forcé. Pour l'activer :
+
+1. Créer une clé API Fusion **scope Read dédiée** (jamais la clé tous scopes).
+2. Repo → Settings → Secrets and variables → Actions → secret `FUSION_API_KEY`
+   (+ `NTFY_TOPIC` optionnel pour les notifications).
+3. Premier test : onglet Actions → « Évaluation quotidienne » → Run workflow.
+
+Limites connues : cron en UTC uniquement (dérive d'une heure en été), retard
+possible de quelques minutes à ~1 h, workflow planifié désactivé après 60 jours
+d'inactivité du repo, runner éphémère (le journal `state/` n'est pas persistant
+d'un run à l'autre — la trace durable est la notification ntfy). `LIVE` est codé
+en dur à `false` dans le workflow : tout armement live exige un commit auditable
+et la séquence du protocole §4.
+
 Variables : `PAIR` (défaut `BTC-EUR`), `LIVE` (défaut `false`), `MAX_EUR_ALLOC`
 (plafond € par entrée, défaut 0), `NTFY_TOPIC`, `STATE_DIR` (défaut `state`).
 

@@ -1,5 +1,35 @@
+# Environment variables
 .env
-state/
+.env*.local
+
+# Python / uv
+.venv
+**/.venv
 __pycache__/
-*.pyc
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
 .pytest_cache/
+
+# IDEs and editors
+.vscode/*
+!.vscode/settings.json
+.idea
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+/logs/
+*.log
+
+# État/journal local du runner (la trace durable est la notification ntfy)
+state/
+
+# Misc
+*.tgz
+.cache
+/tmp/
+/temp/
+/ingest/

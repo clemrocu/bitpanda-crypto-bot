@@ -109,10 +109,18 @@ def quantity_precision(pair_info) -> int:
 
 
 def _decimals_of(value: float) -> int:
-    text = format(value, "f")
-    if "." not in text:
-        return 0
-    return len(text.split(".", 1)[1].rstrip("0")) or 1
+    """Nombre de décimales utiles d'un incrément (< 1), ex. 0.00000001 → 8.
+
+    N.B. format(v, "f") tronque à 6 décimales : passer par Decimal(str(v)),
+    seul moyen d'attraper la vraie précision d'un incrément type Satoshi.
+    """
+    from decimal import Decimal, InvalidOperation  # noqa: PLC0415
+
+    try:
+        exp = Decimal(str(value)).as_tuple().exponent
+        return max(0, -int(exp))
+    except (TypeError, ValueError, InvalidOperation):
+        return DEFAULT_QUANTITY_PRECISION
 
 
 def floor_quantity(qty: float, precision=None) -> float:

@@ -3,6 +3,7 @@ name = "bitpanda-crypto-bot-workspace"
 version = "0.0.2"
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    "griffe>=2",
     "mistralai-capabilities-backend-workflows==0.1.61",
     "mistralai-capabilities-deployment-apps==0.1.61",
 ]
@@ -14,6 +15,12 @@ index-strategy = "first-index"
 # Versions épinglées sur la combinaison éprouvée du socle (06/12/2026) :
 # une résolution libre d'opentelemetry-sdk plus récent casse mistralai-workflows
 # au boot du worker (ImportError LoggingHandler depuis opentelemetry.sdk._logs).
+# LEÇON du 08/12/2026 : un override ne fait qu'écraser une contrainte EXISTANTE,
+# il n'ajoute jamais un paquet au graphe. mistralai 3.8.0 importe griffe au boot
+# du worker (mistralai.extra.run.tools) : griffe DOIT rester une dépendance réelle
+# (cf. dependencies ci-dessus), faute de quoi chaque régénération du lock le
+# retire et casse le worker (ModuleNotFoundError: No module named 'griffe',
+# rollout failed du 08/12/2026 sur la révision a7ad195).
 override-dependencies = [
     "cryptography>=48.0.1",
     "griffe>=2",

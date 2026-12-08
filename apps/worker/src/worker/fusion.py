@@ -1,14 +1,14 @@
 """Client Bitpanda Fusion (https://api.fusion.bitpanda.com) — partie DONNÉES uniquement.
 
-Auth : header ``x-api-key``, secret workspace ``FUSION_API_KEY`` (l'endpoint candles
+Auth : header « x-api-key », secret workspace FUSION_API_KEY (l'endpoint candles
 renvoie 401 sans clé, vérifié le 06/12/2026). Une clé scope Read suffit pour toutes
 les lectures ; le moindre privilège reste la règle au moment de l'armement live.
 
-AUCUN code d'ordre dans ce module : la v1 du workflow est un dry-run strict.
-L'armement live suivra la séquence du protocole §4 (go explicite du propriétaire +
-arbitrage du scope Trade sur une clé dédiée + ordre pilote 10 EUR), par une
-évolution versionnée du code, avec les champs create_order revalidés contre la
-spec OpenAPI officielle (docs.fusion.bitpanda.com).
+AUCUN code d'ordre dans ce module, même armé : les ordres vivent dans
+worker/fusion_orders.py (v1.1 du 08/12/2026). L'armement live a suivi la séquence
+du protocole §4 (go explicite du propriétaire + arbitrage consigné du scope Trade,
+clé actuelle conservée + ordre pilote 10 EUR), par l'évolution versionnée v1.1,
+champs revalidés contre la spec OpenAPI officielle (docs.fusion.bitpanda.com).
 
 LEÇON TEMPORAL : httpx ne s'importe jamais au niveau du module d'un workflow (le
 sandbox déterministe le refuse au boot) ; les imports réseau sont DANS les fonctions.
@@ -119,3 +119,18 @@ async def account():
 
 async def balances():
     return await _get_json("/v1/account/balances")
+
+
+async def trading_pairs(pair=None):
+    """Contraintes des paires actives (précisions, limites) — données, aucun ordre."""
+    payload = await _get_json("/v1/pairs", {"pair": pair} if pair else None)
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("pairs", "result", "data"):
+            if isinstance(payload.get(key), list):
+                return payload[key]
+        for v in payload.values():
+            if isinstance(v, list):
+                return v
+    return []

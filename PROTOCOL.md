@@ -43,8 +43,8 @@ Actifs : BTC-EUR (in-échantillon) et ETH-EUR (hors échantillon), bougies daily
 - Évaluation quotidienne 9 h Paris sur la dernière barre complète ; exécution market
   order immédiate via Fusion. Écart clôture → 9 h = risque de suivi, mesuré en dry-run.
 - Démarrage DRY-RUN (aucun ordre). Armement live, dans l'ordre : G1-G5 passés + go
-  explicite du propriétaire + arbitrage du scope Trade (clé dédiée, expiration) +
-  ordre pilote 10 EUR.
+  explicite du propriétaire + arbitrage du scope Trade (clé dédiée, expiration) + ordre
+  pilote 10 EUR.
 - Garde-fous : kill-switch, 1 évaluation/jour, un ordre par changement d'état,
   journal systématique, notification ntfy, capital plafonné, pas d'ordre si < 220 barres.
 
@@ -72,3 +72,40 @@ EMA200 ~64 k€, sous le nuage, Tenkan < Kijun). ETH-EUR : CASH.
 **Verdict : G1-G5 tous PASS.** Le dry-run quotidien est autorisé par le protocole ;
 l'armement live suit la séquence du §4. Nuance consignée : l'ET n'est pas uniformément
 dominant (ETH : Ichimoku seul ×9,02 > ET ×7,82 ; BTC : ET ×12,22 > Ichimoku ×10,99).
+
+## 7. Armement live (v1.1, consigné le 08/12/2026)
+
+Séquence du §4 : G1-G5 PASS (§6) + go explicite du propriétaire (« Ok Go », 08/12/2026)
++ arbitrage consigné du scope Trade + ordre pilote 10 EUR.
+
+- **Arbitrage consigné** : clé Fusion ACTUELLE conservée (Read + Trade + Transfer,
+  expiration à surveiller à chaque renouvellement), connecteur Vibe inchangé (décision
+  du propriétaire du 08/12/2026, levant la réserve du 06/12). Alternative rejetée pour
+  l'instant : clé dédiée à expiration courte.
+- **Capital alloué** : 100 EUR (BOT_CAPITAL_EUR, défaut 100 dans le code ; plafond de
+  parsing 1 000 000 EUR).
+- **Kill-switch** : secret workspace BOT_ARMED. Absent ou ≠ « true » → dry-run strict
+  (v1, aucun ordre). « true » → live. Revérifié juste avant chaque ordre.
+- **Ordre pilote 10 EUR** : validé par le propriétaire ; première tentative le
+  08/12/2026 → REFUS (compte de trading Fusion à solde nul, jamais alimenté : ni EUR
+  ni BTC). À repasser après alimentation du compte Fusion (au moins ~10,03 EUR pour le
+  pilote ; 100 EUR + frais pour la stratégie). L'endpoint d'ordre répond correctement
+  (rejet 422 « taille/valeur trop grande », pas 401/403) : clé et scope Trade
+  fonctionnels, seul le financement manque.
+- **Évolution versionnée** (apps/worker 0.1.0 → 0.2.0) : worker/live.py (helpers purs :
+  kill-switch, capital, soldes, précision, journal d'ordre), worker/fusion_orders.py
+  (client ordres POST /v1/account/orders : UNE tentative, jamais de retry — un retry
+  aveugle peut doubler la position), worker/fusion.py (+ trading_pairs, données
+  uniquement), branche live du workflow btceur-daily gated par BOT_ARMED, tests purs
+  (apps/worker/tests/test_live.py).
+- **Défense sur anomalie** : solde insuffisant, ordre refusé ou configuration invalide →
+  notification ntfy puis échec du run → la programmation (pause_on_failure) s'arrête
+  jusqu'à intervention : aucun état divergent ne s'accumule en silence. VENTE =
+  market Sell du solde BTC disponible arrondi au-dessous à la précision de la paire
+  (défaut 8 décimales).
+- **États de sortie du workflow** : silence / signal (dry-run) / executed (live) /
+  aborted_kill_switch ; anomalies → run FAILED + notification.
+- **Étape restante avant le premier ordre automatique** : alimentation du compte
+  Fusion, ordre pilote 10 EUR réussi, puis création du secret BOT_ARMED = « true » et
+  redéploiement avec le binding correspondant. Le bot reste en dry-run tant que
+  BOT_ARMED n'est pas armé sur le déploiement.
